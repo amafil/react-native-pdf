@@ -1819,47 +1819,132 @@ static CGFloat RNPDFPointToSegmentDistanceSq(CGPoint p, CGPoint a, CGPoint b)
     return px * px + py * py;
 }
 
-static CGFloat RNPDFCrossProduct(CGPoint a, CGPoint b, CGPoint c)
+static BOOL RNPDFClipSegmentToCircle(CGPoint a, CGPoint b, CGPoint center, CGFloat radius, CGFloat *outMin, CGFloat *outMax)
 {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
-
-static BOOL RNPDFPointOnBoundingSegment(CGPoint p, CGPoint a, CGPoint b)
-{
-    const CGFloat eps = 1e-5f;
-    return p.x >= MIN(a.x, b.x) - eps && p.x <= MAX(a.x, b.x) + eps &&
-           p.y >= MIN(a.y, b.y) - eps && p.y <= MAX(a.y, b.y) + eps;
-}
-
-static BOOL RNPDFSegmentsIntersect(CGPoint a, CGPoint b, CGPoint c, CGPoint d)
-{
-    const CGFloat eps = 1e-6f;
-    CGFloat d1 = RNPDFCrossProduct(c, d, a);
-    CGFloat d2 = RNPDFCrossProduct(c, d, b);
-    CGFloat d3 = RNPDFCrossProduct(a, b, c);
-    CGFloat d4 = RNPDFCrossProduct(a, b, d);
-
-    if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
-        ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
-        return YES;
+    CGFloat vx = b.x - a.x;
+    CGFloat vy = b.y - a.y;
+    CGFloat ox = a.x - center.x;
+    CGFloat oy = a.y - center.y;
+    CGFloat aa = vx * vx + vy * vy;
+    CGFloat rSq = radius * radius;
+    if (aa <= 1e-12) {
+        if (ox * ox + oy * oy <= rSq) {
+            *outMin = 0.0;
+            *outMax = 1.0;
+            return YES;
+        }
+        return NO;
     }
-    if (fabs(d1) <= eps && RNPDFPointOnBoundingSegment(a, c, d)) { return YES; }
-    if (fabs(d2) <= eps && RNPDFPointOnBoundingSegment(b, c, d)) { return YES; }
-    if (fabs(d3) <= eps && RNPDFPointOnBoundingSegment(c, a, b)) { return YES; }
-    if (fabs(d4) <= eps && RNPDFPointOnBoundingSegment(d, a, b)) { return YES; }
-    return NO;
+    CGFloat halfB = ox * vx + oy * vy;
+    CGFloat c = ox * ox + oy * oy - rSq;
+    CGFloat disc = halfB * halfB - aa * c;
+    if (disc < 0.0) {
+        return NO;
+    }
+    CGFloat sqrtDisc = sqrt(disc);
+    CGFloat t0 = (-halfB - sqrtDisc) / aa;
+    CGFloat t1 = (-halfB + sqrtDisc) / aa;
+    CGFloat lo = MAX(0.0, t0);
+    CGFloat hi = MIN(1.0, t1);
+    if (lo > hi) {
+        return NO;
+    }
+    *outMin = lo;
+    *outMax = hi;
+    return YES;
 }
 
-static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, CGPoint d)
+static BOOL RNPDFClipLinearSlab(CGFloat val0, CGFloat dVal, CGFloat minVal, CGFloat maxVal, CGFloat *tLo, CGFloat *tHi)
 {
-    if (RNPDFSegmentsIntersect(a, b, c, d)) {
-        return 0.0f;
+    if (fabs(dVal) <= 1e-12) {
+        return val0 >= minVal && val0 <= maxVal;
     }
-    CGFloat d1 = RNPDFPointToSegmentDistanceSq(a, c, d);
-    CGFloat d2 = RNPDFPointToSegmentDistanceSq(b, c, d);
-    CGFloat d3 = RNPDFPointToSegmentDistanceSq(c, a, b);
-    CGFloat d4 = RNPDFPointToSegmentDistanceSq(d, a, b);
-    return MIN(MIN(d1, d2), MIN(d3, d4));
+    CGFloat t1 = (minVal - val0) / dVal;
+    CGFloat t2 = (maxVal - val0) / dVal;
+    if (t1 > t2) {
+        CGFloat tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+    }
+    if (t1 > *tLo) { *tLo = t1; }
+    if (t2 < *tHi) { *tHi = t2; }
+    return *tLo <= *tHi;
+}
+
+static BOOL RNPDFClipSegmentToCapsule(CGPoint a, CGPoint b, CGPoint e0, CGPoint e1, CGFloat radius, CGFloat *outEnter, CGFloat *outExit)
+{
+    BOOL hasHit = NO;
+    CGFloat enterT = 1.0;
+    CGFloat exitT = 0.0;
+
+    CGFloat t0 = 0.0, t1 = 0.0;
+    if (RNPDFClipSegmentToCircle(a, b, e0, radius, &t0, &t1)) {
+        hasHit = YES;
+        enterT = MIN(enterT, t0);
+        exitT = MAX(exitT, t1);
+    }
+
+    CGFloat ex = e1.x - e0.x;
+    CGFloat ey = e1.y - e0.y;
+    CGFloat lenSq = ex * ex + ey * ey;
+    if (lenSq > 1e-12) {
+        if (RNPDFClipSegmentToCircle(a, b, e1, radius, &t0, &t1)) {
+            hasHit = YES;
+            enterT = MIN(enterT, t0);
+            exitT = MAX(exitT, t1);
+        }
+
+        CGFloat len = sqrt(lenSq);
+        CGFloat ux = ex / len;
+        CGFloat uy = ey / len;
+        CGFloat nx = -uy;
+        CGFloat ny = ux;
+
+        CGFloat vx = b.x - a.x;
+        CGFloat vy = b.y - a.y;
+        CGFloat ox = a.x - e0.x;
+        CGFloat oy = a.y - e0.y;
+
+        CGFloat s0 = ox * ux + oy * uy;
+        CGFloat ds = vx * ux + vy * uy;
+        CGFloat h0 = ox * nx + oy * ny;
+        CGFloat dh = vx * nx + vy * ny;
+
+        CGFloat rLo = 0.0;
+        CGFloat rHi = 1.0;
+        if (RNPDFClipLinearSlab(s0, ds, 0.0, len, &rLo, &rHi) &&
+            RNPDFClipLinearSlab(h0, dh, -radius, radius, &rLo, &rHi)) {
+            hasHit = YES;
+            enterT = MIN(enterT, rLo);
+            exitT = MAX(exitT, rHi);
+        }
+    }
+
+    if (!hasHit) {
+        return NO;
+    }
+
+    const CGFloat eps = 1e-5;
+    if (exitT - enterT <= eps && enterT > eps && exitT < 1.0 - eps) {
+        return NO;
+    }
+
+    *outEnter = enterT;
+    *outExit = exitT;
+    return YES;
+}
+
+static void RNPDFAppendNormalizedPoint(NSMutableArray<NSDictionary *> *points, CGPoint pt)
+{
+    if (points.count > 0) {
+        NSDictionary *last = points.lastObject;
+        CGFloat dx = [last[@"x"] doubleValue] - pt.x;
+        CGFloat dy = [last[@"y"] doubleValue] - pt.y;
+        if (dx * dx + dy * dy <= 1e-14) {
+            return;
+        }
+    }
+    [points addObject:@{@"x": @(pt.x), @"y": @(pt.y)}];
 }
 
 @implementation RNPDFAnnotationOverlay
@@ -1869,9 +1954,10 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
     NSMutableArray<NSDictionary *> *_undoHistory;
     BOOL _inkReachedPageBoundary;
     BOOL _isErasing;
+    BOOL _eraserDidModify;
     CGPoint _eraserLastPoint;
     CGPoint _eraserCurrentPoint;
-    NSMutableSet<NSString *> *_pendingErasedIds;
+    NSMutableArray<NSMutableDictionary *> *_eraserWorkingAnnotations;
     NSString *_selectedAnnotationId;
     NSMutableDictionary *_activeSelectionAnnotation;
     NSString *_activeSelectionMode;
@@ -1887,8 +1973,9 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
     if (self = [super initWithFrame:frame]) {
         _draftAnnotations = [NSMutableArray new];
         _undoHistory = [NSMutableArray new];
-        _pendingErasedIds = [NSMutableSet new];
         _isErasing = NO;
+        _eraserDidModify = NO;
+        _eraserWorkingAnnotations = nil;
         _annotationMode = NO;
         _annotationEditable = YES;
         _annotationTool = @"select";
@@ -2521,7 +2608,8 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
         return;
     }
 
-    NSArray *visibleAnnotations = _activeInkAnnotation ? [_draftAnnotations arrayByAddingObject:_activeInkAnnotation] : _draftAnnotations;
+    NSArray *baseAnnotations = (_isErasing && _eraserWorkingAnnotations) ? _eraserWorkingAnnotations : _draftAnnotations;
+    NSArray *visibleAnnotations = _activeInkAnnotation ? [baseAnnotations arrayByAddingObject:_activeInkAnnotation] : baseAnnotations;
     for (NSDictionary *annotation in visibleAnnotations) {
         NSNumber *pageIndexValue = annotation[@"page"];
         NSInteger pageIndex = pageIndexValue.integerValue - 1;
@@ -2538,15 +2626,6 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
             }
 
             UIColor *strokeColor = [self colorForAnnotationType:type style:annotation[@"style"]];
-            NSString *annotationId = annotation[@"id"];
-            if (_isErasing && annotationId.length > 0 && [_pendingErasedIds containsObject:annotationId]) {
-                CGFloat r = 0, g = 0, b = 0, a = 1;
-                if ([strokeColor getRed:&r green:&g blue:&b alpha:&a]) {
-                    strokeColor = [UIColor colorWithRed:r green:g blue:b alpha:a * 0.2f];
-                } else {
-                    strokeColor = [strokeColor colorWithAlphaComponent:0.2f];
-                }
-            }
 
             if (points.count == 1) {
                 NSDictionary *point = points[0];
@@ -2655,9 +2734,29 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
     [self refreshDisplay];
 }
 
-- (void)markAnnotationsHitByEraserFrom:(CGPoint)startPoint to:(CGPoint)endPoint
+- (CGFloat)viewLengthForNormalizedPoints:(NSArray<NSDictionary *> *)points page:(PDFPage *)page
 {
-    if (!_pdfDocument || !_pdfView || _draftAnnotations.count == 0) {
+    if (points.count < 2 || !page) {
+        return 0.0f;
+    }
+
+    CGFloat total = 0.0f;
+    BOOL hasPrev = NO;
+    CGPoint prev = CGPointZero;
+    for (NSDictionary *ptDict in points) {
+        CGPoint curr = [self viewPointForNormalizedPoint:CGPointMake([ptDict[@"x"] doubleValue], [ptDict[@"y"] doubleValue]) page:page];
+        if (hasPrev) {
+            total += hypot(curr.x - prev.x, curr.y - prev.y);
+        }
+        prev = curr;
+        hasPrev = YES;
+    }
+    return total;
+}
+
+- (void)applyEraserSegmentFrom:(CGPoint)startPoint to:(CGPoint)endPoint
+{
+    if (!_pdfDocument || !_pdfView || !_eraserWorkingAnnotations || _eraserWorkingAnnotations.count == 0) {
         return;
     }
 
@@ -2666,29 +2765,30 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
     CGFloat segMaxX = MAX(startPoint.x, endPoint.x);
     CGFloat segMinY = MIN(startPoint.y, endPoint.y);
     CGFloat segMaxY = MAX(startPoint.y, endPoint.y);
+    const CGFloat eps = 1e-5;
 
-    for (NSDictionary *annotation in _draftAnnotations) {
+    NSMutableArray<NSMutableDictionary *> *nextWorking = [NSMutableArray arrayWithCapacity:_eraserWorkingAnnotations.count];
+
+    for (NSMutableDictionary *annotation in _eraserWorkingAnnotations) {
         if (![annotation[@"type"] isEqualToString:@"ink"]) {
-            continue;
-        }
-        NSString *annotationId = annotation[@"id"];
-        if (annotationId.length == 0 || [_pendingErasedIds containsObject:annotationId]) {
+            [nextWorking addObject:annotation];
             continue;
         }
 
         NSNumber *pageIndexValue = annotation[@"page"];
         NSInteger pageIndex = pageIndexValue.integerValue - 1;
         if (pageIndex < 0 || pageIndex >= (NSInteger)_pdfDocument.pageCount) {
+            [nextWorking addObject:annotation];
             continue;
         }
 
         PDFPage *page = [_pdfDocument pageAtIndex:pageIndex];
         if (!page) {
+            [nextWorking addObject:annotation];
             continue;
         }
 
         CGFloat threshold = radius + ([self lineWidthForAnnotation:annotation] / 2.0f);
-        CGFloat thresholdSq = threshold * threshold;
 
         CGPoint pageOrigin = [self viewPointForNormalizedPoint:CGPointMake(0.0f, 0.0f) page:page];
         CGPoint pageEnd = [self viewPointForNormalizedPoint:CGPointMake(1.0f, 1.0f) page:page];
@@ -2697,51 +2797,134 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
         CGFloat pageMinY = MIN(pageOrigin.y, pageEnd.y) - threshold;
         CGFloat pageMaxY = MAX(pageOrigin.y, pageEnd.y) + threshold;
         if (segMaxX < pageMinX || segMinX > pageMaxX || segMaxY < pageMinY || segMinY > pageMaxY) {
+            [nextWorking addObject:annotation];
             continue;
         }
 
         NSArray *points = annotation[@"points"];
         if (![points isKindOfClass:[NSArray class]] || points.count == 0) {
+            [nextWorking addObject:annotation];
             continue;
         }
 
+        // Broadphase AABB check over stroke points in view space.
+        CGFloat minX = CGFLOAT_MAX, maxX = -CGFLOAT_MAX;
+        CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
         NSUInteger validCount = 0;
-        CGPoint prevViewPt = CGPointZero;
-        BOOL hit = NO;
+        CGPoint firstViewPt = CGPointZero;
         for (NSDictionary *ptDict in points) {
             if (![ptDict isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            CGPoint currViewPt = [self viewPointForNormalizedPoint:CGPointMake([ptDict[@"x"] doubleValue], [ptDict[@"y"] doubleValue]) page:page];
+            CGPoint viewPt = [self viewPointForNormalizedPoint:CGPointMake([ptDict[@"x"] doubleValue], [ptDict[@"y"] doubleValue]) page:page];
+            if (validCount == 0) {
+                firstViewPt = viewPt;
+            }
             validCount++;
-            if (validCount == 1) {
-                prevViewPt = currViewPt;
+            minX = MIN(minX, viewPt.x);
+            maxX = MAX(maxX, viewPt.x);
+            minY = MIN(minY, viewPt.y);
+            maxY = MAX(maxY, viewPt.y);
+        }
+
+        if (validCount == 0 ||
+            segMaxX < minX - threshold || segMinX > maxX + threshold ||
+            segMaxY < minY - threshold || segMinY > maxY + threshold) {
+            [nextWorking addObject:annotation];
+            continue;
+        }
+
+        if (validCount == 1) {
+            if (RNPDFPointToSegmentDistanceSq(firstViewPt, startPoint, endPoint) <= threshold * threshold) {
+                _eraserDidModify = YES;
+            } else {
+                [nextWorking addObject:annotation];
+            }
+            continue;
+        }
+
+        // Narrowphase: clip each segment against the moving eraser capsule.
+        BOOL strokeModified = NO;
+        NSMutableArray<NSMutableArray<NSDictionary *> *> *resultPolylines = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *currentPoints = [NSMutableArray array];
+
+        BOOL hasPrev = NO;
+        CGPoint prevNorm = CGPointZero;
+        CGPoint prevView = CGPointZero;
+        for (NSDictionary *ptDict in points) {
+            if (![ptDict isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            CGPoint currNorm = CGPointMake([ptDict[@"x"] doubleValue], [ptDict[@"y"] doubleValue]);
+            CGPoint currView = [self viewPointForNormalizedPoint:currNorm page:page];
+            if (!hasPrev) {
+                prevNorm = currNorm;
+                prevView = currView;
+                hasPrev = YES;
                 continue;
             }
 
-            CGFloat minX = MIN(prevViewPt.x, currViewPt.x) - threshold;
-            CGFloat maxX = MAX(prevViewPt.x, currViewPt.x) + threshold;
-            CGFloat minY = MIN(prevViewPt.y, currViewPt.y) - threshold;
-            CGFloat maxY = MAX(prevViewPt.y, currViewPt.y) + threshold;
-            if (segMaxX >= minX && segMinX <= maxX && segMaxY >= minY && segMinY <= maxY) {
-                if (RNPDFSegmentToSegmentDistanceSq(startPoint, endPoint, prevViewPt, currViewPt) <= thresholdSq) {
-                    hit = YES;
-                    break;
+            CGFloat tEnter = 0.0, tExit = 0.0;
+            BOOL hit = RNPDFClipSegmentToCapsule(prevView, currView, startPoint, endPoint, threshold, &tEnter, &tExit);
+            if (!hit) {
+                RNPDFAppendNormalizedPoint(currentPoints, prevNorm);
+                RNPDFAppendNormalizedPoint(currentPoints, currNorm);
+            } else {
+                strokeModified = YES;
+                if (tEnter > eps) {
+                    CGPoint enterNorm = CGPointMake(
+                        prevNorm.x + (currNorm.x - prevNorm.x) * tEnter,
+                        prevNorm.y + (currNorm.y - prevNorm.y) * tEnter
+                    );
+                    RNPDFAppendNormalizedPoint(currentPoints, prevNorm);
+                    RNPDFAppendNormalizedPoint(currentPoints, enterNorm);
+                }
+                if (currentPoints.count >= 2) {
+                    [resultPolylines addObject:currentPoints];
+                }
+                currentPoints = [NSMutableArray array];
+
+                if (tExit < 1.0 - eps) {
+                    CGPoint exitNorm = CGPointMake(
+                        prevNorm.x + (currNorm.x - prevNorm.x) * tExit,
+                        prevNorm.y + (currNorm.y - prevNorm.y) * tExit
+                    );
+                    RNPDFAppendNormalizedPoint(currentPoints, exitNorm);
+                    RNPDFAppendNormalizedPoint(currentPoints, currNorm);
                 }
             }
-            prevViewPt = currViewPt;
+
+            prevNorm = currNorm;
+            prevView = currView;
+        }
+        if (currentPoints.count >= 2) {
+            [resultPolylines addObject:currentPoints];
         }
 
-        if (!hit && validCount == 1) {
-            if (RNPDFPointToSegmentDistanceSq(prevViewPt, startPoint, endPoint) <= thresholdSq) {
-                hit = YES;
+        if (!strokeModified) {
+            [nextWorking addObject:annotation];
+            continue;
+        }
+
+        _eraserDidModify = YES;
+        for (NSMutableArray<NSDictionary *> *polyline in resultPolylines) {
+            if ([self viewLengthForNormalizedPoints:polyline page:page] < 1.0f) {
+                continue;
             }
-        }
-
-        if (hit) {
-            [_pendingErasedIds addObject:annotationId];
+            NSMutableDictionary *fragment = [@{
+                @"id": [self nextLocalAnnotationId],
+                @"page": annotation[@"page"] ?: @(1),
+                @"type": @"ink",
+                @"points": polyline,
+            } mutableCopy];
+            if (annotation[@"style"]) {
+                fragment[@"style"] = [annotation[@"style"] copy];
+            }
+            [nextWorking addObject:fragment];
         }
     }
+
+    _eraserWorkingAnnotations = nextWorking;
 }
 
 - (void)beginEraserAtViewPoint:(CGPoint)viewPoint
@@ -2752,9 +2935,11 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
 
     [self cancelEraser];
     _isErasing = YES;
+    _eraserDidModify = NO;
+    _eraserWorkingAnnotations = [_draftAnnotations mutableCopy];
     _eraserLastPoint = viewPoint;
     _eraserCurrentPoint = viewPoint;
-    [self markAnnotationsHitByEraserFrom:viewPoint to:viewPoint];
+    [self applyEraserSegmentFrom:viewPoint to:viewPoint];
     [self refreshDisplay];
 }
 
@@ -2768,7 +2953,7 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
         return;
     }
 
-    [self markAnnotationsHitByEraserFrom:_eraserLastPoint to:viewPoint];
+    [self applyEraserSegmentFrom:_eraserLastPoint to:viewPoint];
     _eraserLastPoint = viewPoint;
     _eraserCurrentPoint = viewPoint;
     [self refreshDisplay];
@@ -2784,13 +2969,34 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
         return;
     }
 
+    NSMutableArray<NSMutableDictionary *> *committed = _eraserWorkingAnnotations;
+    BOOL didModify = _eraserDidModify;
+    _isErasing = NO;
+    _eraserDidModify = NO;
+    _eraserWorkingAnnotations = nil;
+
+    if (!didModify || !committed) {
+        [self refreshDisplay];
+        return;
+    }
+
+    NSMutableSet<NSString *> *afterIds = [NSMutableSet setWithCapacity:committed.count];
+    for (NSDictionary *annotation in committed) {
+        NSString *annotationId = annotation[@"id"];
+        if (annotationId.length > 0) {
+            [afterIds addObject:annotationId];
+        }
+    }
+
+    NSMutableSet<NSString *> *beforeIds = [NSMutableSet setWithCapacity:_draftAnnotations.count];
     NSMutableArray<NSDictionary *> *removedItems = [NSMutableArray array];
-    NSMutableIndexSet *indicesToRemove = [NSMutableIndexSet indexSet];
     for (NSUInteger i = 0; i < _draftAnnotations.count; i++) {
         NSMutableDictionary *annotation = _draftAnnotations[i];
         NSString *annotationId = annotation[@"id"];
-        if (annotationId.length > 0 && [_pendingErasedIds containsObject:annotationId]) {
-            [indicesToRemove addIndex:i];
+        if (annotationId.length > 0) {
+            [beforeIds addObject:annotationId];
+        }
+        if (annotationId.length == 0 || ![afterIds containsObject:annotationId]) {
             [removedItems addObject:@{@"index": @(i), @"annotation": annotation}];
             if ([_selectedAnnotationId isEqualToString:annotationId]) {
                 _selectedAnnotationId = nil;
@@ -2798,16 +3004,21 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
         }
     }
 
-    _isErasing = NO;
-    [_pendingErasedIds removeAllObjects];
+    NSMutableArray<NSString *> *addedIds = [NSMutableArray array];
+    for (NSDictionary *annotation in committed) {
+        NSString *annotationId = annotation[@"id"];
+        if (annotationId.length > 0 && ![beforeIds containsObject:annotationId]) {
+            [addedIds addObject:annotationId];
+        }
+    }
 
-    if (removedItems.count == 0) {
+    if (removedItems.count == 0 && addedIds.count == 0) {
         [self refreshDisplay];
         return;
     }
 
-    [_draftAnnotations removeObjectsAtIndexes:indicesToRemove];
-    [_undoHistory addObject:@{@"kind": @"erase", @"items": removedItems}];
+    _draftAnnotations = committed;
+    [_undoHistory addObject:@{@"kind": @"erase", @"items": removedItems, @"addedIds": addedIds}];
     [self refreshDisplay];
     [self notifyUndoState];
     if (self.onInkEvent) {
@@ -2817,9 +3028,10 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
 
 - (void)cancelEraser
 {
-    BOOL wasErasing = _isErasing || _pendingErasedIds.count > 0;
+    BOOL wasErasing = _isErasing || _eraserWorkingAnnotations != nil;
     _isErasing = NO;
-    [_pendingErasedIds removeAllObjects];
+    _eraserDidModify = NO;
+    _eraserWorkingAnnotations = nil;
     if (wasErasing) {
         [self refreshDisplay];
     }
@@ -2865,8 +3077,26 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
                 return;
             }
         } else if ([kind isEqualToString:@"erase"]) {
+            BOOL changed = NO;
+            NSArray<NSString *> *addedIds = entry[@"addedIds"];
+            if (addedIds.count > 0) {
+                NSSet<NSString *> *addedSet = [NSSet setWithArray:addedIds];
+                NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
+                for (NSUInteger i = 0; i < _draftAnnotations.count; i++) {
+                    NSString *existingId = _draftAnnotations[i][@"id"];
+                    if (existingId.length > 0 && [addedSet containsObject:existingId]) {
+                        [toRemove addIndex:i];
+                        if ([_selectedAnnotationId isEqualToString:existingId]) {
+                            _selectedAnnotationId = nil;
+                        }
+                    }
+                }
+                if (toRemove.count > 0) {
+                    [_draftAnnotations removeObjectsAtIndexes:toRemove];
+                    changed = YES;
+                }
+            }
             NSArray<NSDictionary *> *items = entry[@"items"];
-            BOOL restoredAny = NO;
             for (NSDictionary *item in items) {
                 NSMutableDictionary *annotation = item[@"annotation"];
                 NSString *annotationId = annotation[@"id"];
@@ -2880,9 +3110,9 @@ static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, 
                 if (alreadyPresent) { continue; }
                 NSUInteger targetIndex = MIN([item[@"index"] unsignedIntegerValue], _draftAnnotations.count);
                 [_draftAnnotations insertObject:annotation atIndex:targetIndex];
-                restoredAny = YES;
+                changed = YES;
             }
-            if (restoredAny) {
+            if (changed) {
                 [self endSelectionInteraction];
                 [self refreshDisplay];
                 [self notifyUndoState];

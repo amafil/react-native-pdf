@@ -808,11 +808,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         private final java.util.ArrayList<UndoEntry> undoHistory = new java.util.ArrayList<>();
         private boolean inkReachedPageBoundary;
         private boolean isErasing = false;
+        private boolean eraserDidModify = false;
         private float eraserLastX = 0f;
         private float eraserLastY = 0f;
         private float eraserCurrentX = 0f;
         private float eraserCurrentY = 0f;
-        private final java.util.HashSet<String> pendingErasedIds = new java.util.HashSet<>();
+        private java.util.ArrayList<JSONObject> eraserWorkingAnnotations = null;
         private boolean navigationGesture;
 
         private String selectedAnnotationId;
@@ -849,11 +850,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             final String kind;
             final String annotationId;
             final java.util.ArrayList<RemovedAnnotation> removedItems;
+            final java.util.ArrayList<String> addedIds;
 
-            UndoEntry(String kind, String annotationId, java.util.ArrayList<RemovedAnnotation> removedItems) {
+            UndoEntry(String kind, String annotationId, java.util.ArrayList<RemovedAnnotation> removedItems, java.util.ArrayList<String> addedIds) {
                 this.kind = kind;
                 this.annotationId = annotationId;
                 this.removedItems = removedItems;
+                this.addedIds = addedIds;
             }
         }
 
@@ -1086,7 +1089,10 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
 
             Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-            java.util.ArrayList<JSONObject> visible = new java.util.ArrayList<>(draftAnnotations);
+            java.util.ArrayList<JSONObject> baseAnnotations = (isErasing && eraserWorkingAnnotations != null)
+                ? eraserWorkingAnnotations
+                : draftAnnotations;
+            java.util.ArrayList<JSONObject> visible = new java.util.ArrayList<>(baseAnnotations);
             if (activeInkAnnotation != null) { visible.add(activeInkAnnotation); }
             for (JSONObject annotation : visible) {
                 int pageIndex = annotation.optInt("page", 1) - 1;
@@ -1107,15 +1113,6 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                     }
 
                     int color = annotationColor(annotation, Color.BLACK);
-                    String annotationId = annotation.optString("id", "");
-                    if (isErasing && !annotationId.isEmpty() && pendingErasedIds.contains(annotationId)) {
-                        color = Color.argb(
-                            Math.round(Color.alpha(color) * 0.2f),
-                            Color.red(color),
-                            Color.green(color),
-                            Color.blue(color)
-                        );
-                    }
 
                     if (points.length() == 1) {
                         JSONObject point = points.optJSONObject(0);
@@ -1625,152 +1622,358 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             invalidate();
         }
 
-        private float pointToSegmentDistanceSq(float px, float py, float ax, float ay, float bx, float by) {
-            float dx = bx - ax;
-            float dy = by - ay;
-            float lenSq = dx * dx + dy * dy;
-            if (lenSq <= 1e-6f) {
-                float ex = px - ax;
-                float ey = py - ay;
+        private double pointToSegmentDistanceSq(double px, double py, double ax, double ay, double bx, double by) {
+            double dx = bx - ax;
+            double dy = by - ay;
+            double lenSq = dx * dx + dy * dy;
+            if (lenSq <= 1e-6) {
+                double ex = px - ax;
+                double ey = py - ay;
                 return ex * ex + ey * ey;
             }
-            float t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
-            t = Math.max(0f, Math.min(1f, t));
-            float projX = ax + t * dx;
-            float projY = ay + t * dy;
-            float ex = px - projX;
-            float ey = py - projY;
+            double t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+            t = Math.max(0.0, Math.min(1.0, t));
+            double projX = ax + t * dx;
+            double projY = ay + t * dy;
+            double ex = px - projX;
+            double ey = py - projY;
             return ex * ex + ey * ey;
         }
 
-        private float crossProduct(float ax, float ay, float bx, float by, float cx, float cy) {
-            return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        }
-
-        private boolean pointOnBoundingSegment(float px, float py, float ax, float ay, float bx, float by) {
-            final float eps = 1e-5f;
-            return px >= Math.min(ax, bx) - eps && px <= Math.max(ax, bx) + eps &&
-                   py >= Math.min(ay, by) - eps && py <= Math.max(ay, by) + eps;
-        }
-
-        private boolean segmentsIntersect(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
-            final float eps = 1e-6f;
-            float d1 = crossProduct(cx, cy, dx, dy, ax, ay);
-            float d2 = crossProduct(cx, cy, dx, dy, bx, by);
-            float d3 = crossProduct(ax, ay, bx, by, cx, cy);
-            float d4 = crossProduct(ax, ay, bx, by, dx, dy);
-
-            if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
-                ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
-                return true;
+        private boolean clipSegmentToCircle(double ax, double ay, double bx, double by, double cx, double cy, double radius, double[] outRange) {
+            double vx = bx - ax;
+            double vy = by - ay;
+            double ox = ax - cx;
+            double oy = ay - cy;
+            double aa = vx * vx + vy * vy;
+            double rSq = radius * radius;
+            if (aa <= 1e-12) {
+                if (ox * ox + oy * oy <= rSq) {
+                    outRange[0] = 0.0;
+                    outRange[1] = 1.0;
+                    return true;
+                }
+                return false;
             }
-            if (Math.abs(d1) <= eps && pointOnBoundingSegment(ax, ay, cx, cy, dx, dy)) { return true; }
-            if (Math.abs(d2) <= eps && pointOnBoundingSegment(bx, by, cx, cy, dx, dy)) { return true; }
-            if (Math.abs(d3) <= eps && pointOnBoundingSegment(cx, cy, ax, ay, bx, by)) { return true; }
-            if (Math.abs(d4) <= eps && pointOnBoundingSegment(dx, dy, ax, ay, bx, by)) { return true; }
-            return false;
-        }
-
-        private float segmentToSegmentDistanceSq(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
-            if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) {
-                return 0f;
+            double halfB = ox * vx + oy * vy;
+            double c = ox * ox + oy * oy - rSq;
+            double disc = halfB * halfB - aa * c;
+            if (disc < 0.0) {
+                return false;
             }
-            float d1 = pointToSegmentDistanceSq(ax, ay, cx, cy, dx, dy);
-            float d2 = pointToSegmentDistanceSq(bx, by, cx, cy, dx, dy);
-            float d3 = pointToSegmentDistanceSq(cx, cy, ax, ay, bx, by);
-            float d4 = pointToSegmentDistanceSq(dx, dy, ax, ay, bx, by);
-            return Math.min(Math.min(d1, d2), Math.min(d3, d4));
+            double sqrtDisc = Math.sqrt(disc);
+            double t0 = (-halfB - sqrtDisc) / aa;
+            double t1 = (-halfB + sqrtDisc) / aa;
+            double lo = Math.max(0.0, t0);
+            double hi = Math.min(1.0, t1);
+            if (lo > hi) {
+                return false;
+            }
+            outRange[0] = lo;
+            outRange[1] = hi;
+            return true;
         }
 
-        private void markAnnotationsHitByEraser(float startX, float startY, float endX, float endY) {
-            if (PdfView.this.getPageCount() <= 0 || draftAnnotations.isEmpty()) {
+        private boolean clipLinearSlab(double val0, double dVal, double minVal, double maxVal, double[] range) {
+            if (Math.abs(dVal) <= 1e-12) {
+                return val0 >= minVal && val0 <= maxVal;
+            }
+            double t1 = (minVal - val0) / dVal;
+            double t2 = (maxVal - val0) / dVal;
+            if (t1 > t2) {
+                double tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+            }
+            if (t1 > range[0]) { range[0] = t1; }
+            if (t2 < range[1]) { range[1] = t2; }
+            return range[0] <= range[1];
+        }
+
+        private boolean clipSegmentToCapsule(double ax, double ay, double bx, double by, double e0x, double e0y, double e1x, double e1y, double radius, double[] outRange, double[] tmpRange) {
+            boolean hasHit = false;
+            double enterT = 1.0;
+            double exitT = 0.0;
+
+            if (clipSegmentToCircle(ax, ay, bx, by, e0x, e0y, radius, tmpRange)) {
+                hasHit = true;
+                enterT = Math.min(enterT, tmpRange[0]);
+                exitT = Math.max(exitT, tmpRange[1]);
+            }
+
+            double ex = e1x - e0x;
+            double ey = e1y - e0y;
+            double lenSq = ex * ex + ey * ey;
+            if (lenSq > 1e-12) {
+                if (clipSegmentToCircle(ax, ay, bx, by, e1x, e1y, radius, tmpRange)) {
+                    hasHit = true;
+                    enterT = Math.min(enterT, tmpRange[0]);
+                    exitT = Math.max(exitT, tmpRange[1]);
+                }
+
+                double len = Math.sqrt(lenSq);
+                double ux = ex / len;
+                double uy = ey / len;
+                double nx = -uy;
+                double ny = ux;
+
+                double vx = bx - ax;
+                double vy = by - ay;
+                double ox = ax - e0x;
+                double oy = ay - e0y;
+
+                double s0 = ox * ux + oy * uy;
+                double ds = vx * ux + vy * uy;
+                double h0 = ox * nx + oy * ny;
+                double dh = vx * nx + vy * ny;
+
+                tmpRange[0] = 0.0;
+                tmpRange[1] = 1.0;
+                if (clipLinearSlab(s0, ds, 0.0, len, tmpRange) &&
+                    clipLinearSlab(h0, dh, -radius, radius, tmpRange)) {
+                    hasHit = true;
+                    enterT = Math.min(enterT, tmpRange[0]);
+                    exitT = Math.max(exitT, tmpRange[1]);
+                }
+            }
+
+            if (!hasHit) {
+                return false;
+            }
+
+            final double eps = 1e-5;
+            if (exitT - enterT <= eps && enterT > eps && exitT < 1.0 - eps) {
+                return false;
+            }
+
+            outRange[0] = enterT;
+            outRange[1] = exitT;
+            return true;
+        }
+
+        private void appendNormalizedPoint(java.util.ArrayList<double[]> points, double x, double y) {
+            if (!points.isEmpty()) {
+                double[] last = points.get(points.size() - 1);
+                double dx = last[0] - x;
+                double dy = last[1] - y;
+                if (dx * dx + dy * dy <= 1e-14) {
+                    return;
+                }
+            }
+            points.add(new double[] { x, y });
+        }
+
+        private double viewLengthForNormalizedPoints(java.util.ArrayList<double[]> points, PageRenderInfo pageRenderInfo) {
+            if (points.size() < 2 || pageRenderInfo == null) {
+                return 0.0;
+            }
+            double total = 0.0;
+            double prevX = pageRenderInfo.left + (points.get(0)[0] * pageRenderInfo.width);
+            double prevY = pageRenderInfo.top + (points.get(0)[1] * pageRenderInfo.height);
+            for (int i = 1; i < points.size(); i++) {
+                double currX = pageRenderInfo.left + (points.get(i)[0] * pageRenderInfo.width);
+                double currY = pageRenderInfo.top + (points.get(i)[1] * pageRenderInfo.height);
+                total += Math.hypot(currX - prevX, currY - prevY);
+                prevX = currX;
+                prevY = currY;
+            }
+            return total;
+        }
+
+        private void applyEraserSegment(float startX, float startY, float endX, float endY) {
+            if (PdfView.this.getPageCount() <= 0 || eraserWorkingAnnotations == null || eraserWorkingAnnotations.isEmpty()) {
                 return;
             }
 
             float radiusPx = getEraserRadiusPx();
+            float minFragmentPx = getDisplayDensity();
             float segMinX = Math.min(startX, endX);
             float segMaxX = Math.max(startX, endX);
             float segMinY = Math.min(startY, endY);
             float segMaxY = Math.max(startY, endY);
+            final double eps = 1e-5;
+            double[] clipRange = new double[2];
+            double[] tmpRange = new double[2];
 
-            for (JSONObject annotation : draftAnnotations) {
+            java.util.ArrayList<JSONObject> nextWorking = new java.util.ArrayList<>(eraserWorkingAnnotations.size());
+
+            for (JSONObject annotation : eraserWorkingAnnotations) {
                 if (!"ink".equals(annotation.optString("type", ""))) {
-                    continue;
-                }
-                String annotationId = annotation.optString("id", "");
-                if (annotationId.isEmpty() || pendingErasedIds.contains(annotationId)) {
+                    nextWorking.add(annotation);
                     continue;
                 }
 
                 int pageIndex = annotation.optInt("page", 1) - 1;
                 if (pageIndex < 0 || pageIndex >= PdfView.this.getPageCount()) {
+                    nextWorking.add(annotation);
                     continue;
                 }
 
                 PageRenderInfo pageRenderInfo = PdfView.this.getPageRenderInfo(pageIndex);
                 if (pageRenderInfo == null) {
+                    nextWorking.add(annotation);
                     continue;
                 }
 
                 float strokeWidth = Math.max(1f, (float) styleFor(annotation).optDouble("thickness", 2.0));
                 float threshold = radiusPx + (strokeWidth / 2f);
-                float thresholdSq = threshold * threshold;
 
                 float pageMinX = pageRenderInfo.left - threshold;
                 float pageMaxX = pageRenderInfo.left + pageRenderInfo.width + threshold;
                 float pageMinY = pageRenderInfo.top - threshold;
                 float pageMaxY = pageRenderInfo.top + pageRenderInfo.height + threshold;
                 if (segMaxX < pageMinX || segMinX > pageMaxX || segMaxY < pageMinY || segMinY > pageMaxY) {
+                    nextWorking.add(annotation);
                     continue;
                 }
 
                 JSONArray points = annotation.optJSONArray("points");
                 if (points == null || points.length() == 0) {
+                    nextWorking.add(annotation);
                     continue;
                 }
 
+                // Broadphase AABB over stroke points in view space.
+                float minX = Float.MAX_VALUE;
+                float maxX = -Float.MAX_VALUE;
+                float minY = Float.MAX_VALUE;
+                float maxY = -Float.MAX_VALUE;
                 int validCount = 0;
-                float prevX = 0f;
-                float prevY = 0f;
-                boolean hit = false;
+                double firstViewX = 0.0;
+                double firstViewY = 0.0;
                 for (int i = 0; i < points.length(); i++) {
                     JSONObject point = points.optJSONObject(i);
                     if (point == null) {
                         continue;
                     }
-                    float currX = pageRenderInfo.left + ((float) point.optDouble("x", 0f) * pageRenderInfo.width);
-                    float currY = pageRenderInfo.top + ((float) point.optDouble("y", 0f) * pageRenderInfo.height);
+                    float vx = pageRenderInfo.left + ((float) point.optDouble("x", 0.0) * pageRenderInfo.width);
+                    float vy = pageRenderInfo.top + ((float) point.optDouble("y", 0.0) * pageRenderInfo.height);
+                    if (validCount == 0) {
+                        firstViewX = vx;
+                        firstViewY = vy;
+                    }
                     validCount++;
-                    if (validCount == 1) {
-                        prevX = currX;
-                        prevY = currY;
+                    minX = Math.min(minX, vx);
+                    maxX = Math.max(maxX, vx);
+                    minY = Math.min(minY, vy);
+                    maxY = Math.max(maxY, vy);
+                }
+
+                if (validCount == 0 ||
+                    segMaxX < minX - threshold || segMinX > maxX + threshold ||
+                    segMaxY < minY - threshold || segMinY > maxY + threshold) {
+                    nextWorking.add(annotation);
+                    continue;
+                }
+
+                if (validCount == 1) {
+                    if (pointToSegmentDistanceSq(firstViewX, firstViewY, startX, startY, endX, endY) <= (double) threshold * (double) threshold) {
+                        eraserDidModify = true;
+                    } else {
+                        nextWorking.add(annotation);
+                    }
+                    continue;
+                }
+
+                boolean strokeModified = false;
+                java.util.ArrayList<java.util.ArrayList<double[]>> resultPolylines = new java.util.ArrayList<>();
+                java.util.ArrayList<double[]> currentPoints = new java.util.ArrayList<>();
+
+                boolean hasPrev = false;
+                double prevNormX = 0.0;
+                double prevNormY = 0.0;
+                double prevViewX = 0.0;
+                double prevViewY = 0.0;
+
+                for (int i = 0; i < points.length(); i++) {
+                    JSONObject point = points.optJSONObject(i);
+                    if (point == null) {
+                        continue;
+                    }
+                    double currNormX = point.optDouble("x", 0.0);
+                    double currNormY = point.optDouble("y", 0.0);
+                    double currViewX = pageRenderInfo.left + (currNormX * pageRenderInfo.width);
+                    double currViewY = pageRenderInfo.top + (currNormY * pageRenderInfo.height);
+                    if (!hasPrev) {
+                        prevNormX = currNormX;
+                        prevNormY = currNormY;
+                        prevViewX = currViewX;
+                        prevViewY = currViewY;
+                        hasPrev = true;
                         continue;
                     }
 
-                    float minX = Math.min(prevX, currX) - threshold;
-                    float maxX = Math.max(prevX, currX) + threshold;
-                    float minY = Math.min(prevY, currY) - threshold;
-                    float maxY = Math.max(prevY, currY) + threshold;
-                    if (segMaxX >= minX && segMinX <= maxX && segMaxY >= minY && segMinY <= maxY) {
-                        if (segmentToSegmentDistanceSq(startX, startY, endX, endY, prevX, prevY, currX, currY) <= thresholdSq) {
-                            hit = true;
-                            break;
+                    boolean hit = clipSegmentToCapsule(prevViewX, prevViewY, currViewX, currViewY, startX, startY, endX, endY, threshold, clipRange, tmpRange);
+                    if (!hit) {
+                        appendNormalizedPoint(currentPoints, prevNormX, prevNormY);
+                        appendNormalizedPoint(currentPoints, currNormX, currNormY);
+                    } else {
+                        strokeModified = true;
+                        double tEnter = clipRange[0];
+                        double tExit = clipRange[1];
+                        if (tEnter > eps) {
+                            double enterX = prevNormX + (currNormX - prevNormX) * tEnter;
+                            double enterY = prevNormY + (currNormY - prevNormY) * tEnter;
+                            appendNormalizedPoint(currentPoints, prevNormX, prevNormY);
+                            appendNormalizedPoint(currentPoints, enterX, enterY);
+                        }
+                        if (currentPoints.size() >= 2) {
+                            resultPolylines.add(currentPoints);
+                        }
+                        currentPoints = new java.util.ArrayList<>();
+
+                        if (tExit < 1.0 - eps) {
+                            double exitX = prevNormX + (currNormX - prevNormX) * tExit;
+                            double exitY = prevNormY + (currNormY - prevNormY) * tExit;
+                            appendNormalizedPoint(currentPoints, exitX, exitY);
+                            appendNormalizedPoint(currentPoints, currNormX, currNormY);
                         }
                     }
-                    prevX = currX;
-                    prevY = currY;
+
+                    prevNormX = currNormX;
+                    prevNormY = currNormY;
+                    prevViewX = currViewX;
+                    prevViewY = currViewY;
+                }
+                if (currentPoints.size() >= 2) {
+                    resultPolylines.add(currentPoints);
                 }
 
-                if (!hit && validCount == 1) {
-                    if (pointToSegmentDistanceSq(prevX, prevY, startX, startY, endX, endY) <= thresholdSq) {
-                        hit = true;
+                if (!strokeModified) {
+                    nextWorking.add(annotation);
+                    continue;
+                }
+
+                eraserDidModify = true;
+                JSONObject style = annotation.optJSONObject("style");
+                int pageNumber = annotation.optInt("page", 1);
+                for (java.util.ArrayList<double[]> polyline : resultPolylines) {
+                    if (viewLengthForNormalizedPoints(polyline, pageRenderInfo) < minFragmentPx) {
+                        continue;
+                    }
+                    try {
+                        JSONObject fragment = new JSONObject();
+                        fragment.put("id", nextLocalAnnotationId());
+                        fragment.put("page", pageNumber);
+                        fragment.put("type", "ink");
+                        JSONArray fragmentPoints = new JSONArray();
+                        for (double[] pt : polyline) {
+                            JSONObject ptObj = new JSONObject();
+                            ptObj.put("x", pt[0]);
+                            ptObj.put("y", pt[1]);
+                            fragmentPoints.put(ptObj);
+                        }
+                        fragment.put("points", fragmentPoints);
+                        if (style != null) {
+                            fragment.put("style", new JSONObject(style.toString()));
+                        }
+                        nextWorking.add(fragment);
+                    } catch (JSONException ignored) {
                     }
                 }
-
-                if (hit) {
-                    pendingErasedIds.add(annotationId);
-                }
             }
+
+            eraserWorkingAnnotations = nextWorking;
         }
 
         private void beginEraser(float x, float y) {
@@ -1779,11 +1982,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             }
             cancelEraser();
             isErasing = true;
+            eraserDidModify = false;
+            eraserWorkingAnnotations = new java.util.ArrayList<>(draftAnnotations);
             eraserLastX = x;
             eraserLastY = y;
             eraserCurrentX = x;
             eraserCurrentY = y;
-            markAnnotationsHitByEraser(x, y, x, y);
+            applyEraserSegment(x, y, x, y);
             invalidate();
         }
 
@@ -1795,7 +2000,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             if (!isErasing) {
                 return;
             }
-            markAnnotationsHitByEraser(eraserLastX, eraserLastY, x, y);
+            applyEraserSegment(eraserLastX, eraserLastY, x, y);
             eraserLastX = x;
             eraserLastY = y;
             eraserCurrentX = x;
@@ -1812,41 +2017,67 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 return;
             }
 
+            java.util.ArrayList<JSONObject> committed = eraserWorkingAnnotations;
+            boolean didModify = eraserDidModify;
+            isErasing = false;
+            eraserDidModify = false;
+            eraserWorkingAnnotations = null;
+
+            if (!didModify || committed == null) {
+                invalidate();
+                return;
+            }
+
+            java.util.HashSet<String> afterIds = new java.util.HashSet<>(committed.size());
+            for (JSONObject annotation : committed) {
+                String annotationId = annotation.optString("id", "");
+                if (!annotationId.isEmpty()) {
+                    afterIds.add(annotationId);
+                }
+            }
+
+            java.util.HashSet<String> beforeIds = new java.util.HashSet<>(draftAnnotations.size());
             java.util.ArrayList<RemovedAnnotation> removedItems = new java.util.ArrayList<>();
-            java.util.ArrayList<JSONObject> surviving = new java.util.ArrayList<>(draftAnnotations.size());
             for (int i = 0; i < draftAnnotations.size(); i++) {
                 JSONObject annotation = draftAnnotations.get(i);
                 String annotationId = annotation.optString("id", "");
-                if (!annotationId.isEmpty() && pendingErasedIds.contains(annotationId)) {
+                if (!annotationId.isEmpty()) {
+                    beforeIds.add(annotationId);
+                }
+                if (annotationId.isEmpty() || !afterIds.contains(annotationId)) {
                     removedItems.add(new RemovedAnnotation(i, annotation));
                     if (annotationId.equals(selectedAnnotationId)) {
                         selectedAnnotationId = null;
                     }
-                } else {
-                    surviving.add(annotation);
                 }
             }
 
-            isErasing = false;
-            pendingErasedIds.clear();
+            java.util.ArrayList<String> addedIds = new java.util.ArrayList<>();
+            for (JSONObject annotation : committed) {
+                String annotationId = annotation.optString("id", "");
+                if (!annotationId.isEmpty() && !beforeIds.contains(annotationId)) {
+                    addedIds.add(annotationId);
+                }
+            }
 
-            if (removedItems.isEmpty()) {
+            if (removedItems.isEmpty() && addedIds.isEmpty()) {
                 invalidate();
                 return;
             }
 
             draftAnnotations.clear();
-            draftAnnotations.addAll(surviving);
-            undoHistory.add(new UndoEntry("erase", null, removedItems));
+            draftAnnotations.addAll(committed);
+            undoHistory.add(new UndoEntry("erase", null, removedItems, addedIds));
             invalidate();
             notifyUndoState();
             PdfView.this.notifyOnChangeWithMessage("eraseEnd|" + removedItems.size());
         }
 
         private void cancelEraser() {
-            boolean wasErasing = isErasing || !pendingErasedIds.isEmpty();
+            boolean wasErasing = isErasing || eraserWorkingAnnotations != null;
             isErasing = false;
-            pendingErasedIds.clear();
+            eraserDidModify = false;
+            eraserWorkingAnnotations = null;
             if (wasErasing) {
                 invalidate();
             }
@@ -1886,23 +2117,38 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                         notifyUndoState();
                         return;
                     }
-                } else if ("erase".equals(entry.kind) && entry.removedItems != null) {
-                    boolean restoredAny = false;
-                    for (RemovedAnnotation item : entry.removedItems) {
-                        String id = item.annotation.optString("id", "");
-                        boolean alreadyPresent = false;
-                        for (JSONObject existing : draftAnnotations) {
-                            if (!id.isEmpty() && id.equals(existing.optString("id", ""))) {
-                                alreadyPresent = true;
-                                break;
+                } else if ("erase".equals(entry.kind)) {
+                    boolean changed = false;
+                    if (entry.addedIds != null && !entry.addedIds.isEmpty()) {
+                        java.util.HashSet<String> addedSet = new java.util.HashSet<>(entry.addedIds);
+                        for (int i = draftAnnotations.size() - 1; i >= 0; i--) {
+                            String existingId = draftAnnotations.get(i).optString("id", "");
+                            if (!existingId.isEmpty() && addedSet.contains(existingId)) {
+                                draftAnnotations.remove(i);
+                                if (existingId.equals(selectedAnnotationId)) {
+                                    selectedAnnotationId = null;
+                                }
+                                changed = true;
                             }
                         }
-                        if (alreadyPresent) { continue; }
-                        int targetIndex = Math.max(0, Math.min(item.index, draftAnnotations.size()));
-                        draftAnnotations.add(targetIndex, item.annotation);
-                        restoredAny = true;
                     }
-                    if (restoredAny) {
+                    if (entry.removedItems != null) {
+                        for (RemovedAnnotation item : entry.removedItems) {
+                            String id = item.annotation.optString("id", "");
+                            boolean alreadyPresent = false;
+                            for (JSONObject existing : draftAnnotations) {
+                                if (!id.isEmpty() && id.equals(existing.optString("id", ""))) {
+                                    alreadyPresent = true;
+                                    break;
+                                }
+                            }
+                            if (alreadyPresent) { continue; }
+                            int targetIndex = Math.max(0, Math.min(item.index, draftAnnotations.size()));
+                            draftAnnotations.add(targetIndex, item.annotation);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
                         clearSelectionInteraction();
                         invalidate();
                         notifyUndoState();
@@ -1918,7 +2164,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 return;
             }
             draftAnnotations.add(activeInkAnnotation);
-            undoHistory.add(new UndoEntry("add", activeInkAnnotation.optString("id"), null));
+            undoHistory.add(new UndoEntry("add", activeInkAnnotation.optString("id"), null, null));
             activeInkAnnotation = null;
             invalidate();
             notifyUndoState();

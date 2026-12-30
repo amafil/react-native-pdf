@@ -159,7 +159,7 @@ export interface PdfProps {
     onAutoScrollEnd?: () => void,
     onAnnotationStrokeEnd?: () => void,
     /**
-     * Invoked after an eraser gesture commits removal of one or more ink strokes.
+     * Invoked after an eraser gesture commits partial or full removal of one or more ink strokes.
      */
     onAnnotationEraseEnd?: (state: { erasedCount: number }) => void,
     onAnnotationUndoStateChanged?: (state: { canUndo: boolean }) => void,
