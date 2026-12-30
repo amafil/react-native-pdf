@@ -183,6 +183,11 @@ public class PdfManager extends SimpleViewManager<PdfView> implements RNPDFPdfVi
         pdfView.setAnnotationInkThickness(annotationInkThickness);
     }
 
+    @ReactProp(name = "annotationEraserRadius")
+    public void setAnnotationEraserRadius(PdfView pdfView, float annotationEraserRadius) {
+        pdfView.setAnnotationEraserRadius(annotationEraserRadius);
+    }
+
     @ReactProp(name = "enablePaging")
     public void setEnablePaging(PdfView pdfView, boolean enablePaging) {
         pdfView.setEnablePaging(enablePaging);

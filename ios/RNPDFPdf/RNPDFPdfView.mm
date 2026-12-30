@@ -108,14 +108,20 @@ static void *RNPDFPdfScrollViewContentOffsetContext = &RNPDFPdfScrollViewContent
 @property(nonatomic, copy) NSString *annotationIdMode;
 @property(nonatomic, copy) NSString *annotationInkColor;
 @property(nonatomic, assign) CGFloat annotationInkThickness;
+@property(nonatomic, assign) CGFloat annotationEraserRadius;
 
 - (void)replaceAnnotationsJSONString:(NSString *)json editable:(BOOL)editable idMode:(NSString *)idMode;
 - (void)setAnnotationMode:(BOOL)annotationMode tool:(NSString *)tool editable:(BOOL)editable idMode:(NSString *)idMode;
 - (void)setInkDefaultsColor:(NSString *)color thickness:(CGFloat)thickness;
+- (void)setEraserRadius:(CGFloat)radius;
 - (void)beginInkAtViewPoint:(CGPoint)viewPoint page:(PDFPage *)page;
 - (void)appendInkPointAtViewPoint:(CGPoint)viewPoint page:(PDFPage *)page;
 - (void)endInk;
 - (void)cancelInk;
+- (void)beginEraserAtViewPoint:(CGPoint)viewPoint;
+- (void)moveEraserToViewPoint:(CGPoint)viewPoint;
+- (void)endEraser;
+- (void)cancelEraser;
 - (void)resetInkHistory;
 - (void)undoLastInkStroke;
 @property(nonatomic, copy) void (^onInkEvent)(NSString *message);
@@ -272,6 +278,10 @@ using namespace facebook::react;
         _annotationInkThickness = newProps.annotationInkThickness;
         [updatedPropNames addObject:@"annotationInkThickness"];
     }
+    if (_annotationEraserRadius != newProps.annotationEraserRadius) {
+        _annotationEraserRadius = newProps.annotationEraserRadius;
+        [updatedPropNames addObject:@"annotationEraserRadius"];
+    }
     if (_fitPolicy != newProps.fitPolicy) {
         _fitPolicy = newProps.fitPolicy;
         [updatedPropNames addObject:@"fitPolicy"];
@@ -315,6 +325,7 @@ using namespace facebook::react;
         }
         [_annotationOverlay setAnnotationMode:_annotationMode tool:_annotationTool editable:_annotationEditable idMode:_annotationIdMode];
         [_annotationOverlay setInkDefaultsColor:_annotationInkColor thickness:_annotationInkThickness];
+        [_annotationOverlay setEraserRadius:_annotationEraserRadius];
         _annotationOverlay.pdfView = _pdfView;
         _annotationOverlay.pdfDocument = _pdfDocument;
     }
@@ -348,6 +359,7 @@ using namespace facebook::react;
     [self removeGestureRecognizer:_longPressRecognizer];
     [self removeGestureRecognizer:_doubleTapEmptyRecognizer];
     [self removeGestureRecognizer:_annotationPanRecognizer];
+    [self removeGestureRecognizer:_inkRecognizer];
 
     [_annotationOverlay removeFromSuperview];
     _annotationOverlay = nil;
@@ -433,6 +445,7 @@ using namespace facebook::react;
     _scrollEnabled = YES;
     _annotationInkColor = @"#111111";
     _annotationInkThickness = 2.0f;
+    _annotationEraserRadius = 16.0f;
     _enableTextSelection = YES;
     _selectedText = nil;
     _currentPDFSelection = nil;
@@ -465,6 +478,7 @@ using namespace facebook::react;
     _annotationOverlay.backgroundColor = UIColor.clearColor;
     _annotationOverlay.userInteractionEnabled = YES;
     [_annotationOverlay setInkDefaultsColor:_annotationInkColor thickness:_annotationInkThickness];
+    [_annotationOverlay setEraserRadius:_annotationEraserRadius];
     [self addSubview:_annotationOverlay];
     [self bringSubviewToFront:_annotationOverlay];
 
@@ -605,7 +619,7 @@ using namespace facebook::react;
 - (void)didSetProps:(NSArray<NSString *> *)changedProps
 {
     // Disable the recognizer itself, including any gesture already in flight.
-    _inkRecognizer.enabled = _annotationMode && _annotationEditable && [_annotationTool isEqualToString:@"ink"];
+    _inkRecognizer.enabled = _annotationMode && _annotationEditable && ([_annotationTool isEqualToString:@"ink"] || [_annotationTool isEqualToString:@"eraser"]);
     if (!_initialed) {
 
         _changedProps = changedProps;
@@ -881,6 +895,7 @@ using namespace facebook::react;
             }
             [_annotationOverlay setAnnotationMode:_annotationMode tool:_annotationTool editable:_annotationEditable idMode:_annotationIdMode];
             [_annotationOverlay setInkDefaultsColor:_annotationInkColor thickness:_annotationInkThickness];
+            [_annotationOverlay setEraserRadius:_annotationEraserRadius];
             _annotationOverlay.pdfView = _pdfView;
             _annotationOverlay.pdfDocument = _pdfDocument;
         }
@@ -1272,21 +1287,41 @@ using namespace facebook::react;
 
 - (void)handleInkGesture:(RNPDFInkGestureRecognizer *)sender
 {
-    if (!_annotationMode || !_annotationEditable || ![_annotationTool isEqualToString:@"ink"]) {
+    if (!_annotationMode || !_annotationEditable) {
         [_annotationOverlay cancelInk];
+        [_annotationOverlay cancelEraser];
         return;
     }
     CGPoint point = sender.inkPoint;
-    PDFPage *page = [_pdfView pageForPoint:point nearest:NO];
-    if (sender.state == UIGestureRecognizerStateBegan) {
-        [_annotationOverlay beginInkAtViewPoint:point page:page];
-    } else if (sender.state == UIGestureRecognizerStateChanged) {
-        [_annotationOverlay appendInkPointAtViewPoint:point page:page];
-    } else if (sender.state == UIGestureRecognizerStateEnded) {
-        [_annotationOverlay endInk];
-    } else if (sender.state == UIGestureRecognizerStateCancelled || sender.state == UIGestureRecognizerStateFailed) {
-        [_annotationOverlay cancelInk];
+    if ([_annotationTool isEqualToString:@"ink"]) {
+        [_annotationOverlay cancelEraser];
+        PDFPage *page = [_pdfView pageForPoint:point nearest:NO];
+        if (sender.state == UIGestureRecognizerStateBegan) {
+            [_annotationOverlay beginInkAtViewPoint:point page:page];
+        } else if (sender.state == UIGestureRecognizerStateChanged) {
+            [_annotationOverlay appendInkPointAtViewPoint:point page:page];
+        } else if (sender.state == UIGestureRecognizerStateEnded) {
+            [_annotationOverlay endInk];
+        } else if (sender.state == UIGestureRecognizerStateCancelled || sender.state == UIGestureRecognizerStateFailed) {
+            [_annotationOverlay cancelInk];
+        }
+        return;
     }
+    if ([_annotationTool isEqualToString:@"eraser"]) {
+        [_annotationOverlay cancelInk];
+        if (sender.state == UIGestureRecognizerStateBegan) {
+            [_annotationOverlay beginEraserAtViewPoint:point];
+        } else if (sender.state == UIGestureRecognizerStateChanged) {
+            [_annotationOverlay moveEraserToViewPoint:point];
+        } else if (sender.state == UIGestureRecognizerStateEnded) {
+            [_annotationOverlay endEraser];
+        } else if (sender.state == UIGestureRecognizerStateCancelled || sender.state == UIGestureRecognizerStateFailed) {
+            [_annotationOverlay cancelEraser];
+        }
+        return;
+    }
+    [_annotationOverlay cancelInk];
+    [_annotationOverlay cancelEraser];
 }
 
 - (void)undoLastInkStroke
@@ -1376,7 +1411,7 @@ using namespace facebook::react;
     [self addGestureRecognizer:annotationPanRecognizer];
     _annotationPanRecognizer = annotationPanRecognizer;
     _inkRecognizer = [[RNPDFInkGestureRecognizer alloc] initWithTarget:self action:@selector(handleInkGesture:)];
-    _inkRecognizer.enabled = _annotationMode && _annotationEditable && [_annotationTool isEqualToString:@"ink"];
+    _inkRecognizer.enabled = _annotationMode && _annotationEditable && ([_annotationTool isEqualToString:@"ink"] || [_annotationTool isEqualToString:@"eraser"]);
     _inkRecognizer.delegate = self;
     _inkRecognizer.cancelsTouchesInView = NO;
     _inkRecognizer.delaysTouchesBegan = NO;
@@ -1394,9 +1429,9 @@ using namespace facebook::react;
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch
 {
-    BOOL inkEnabled = _annotationMode && _annotationEditable && [_annotationTool isEqualToString:@"ink"];
-    if (recognizer == _inkRecognizer) { return inkEnabled; }
-    if (inkEnabled && (recognizer == _singleTapRecognizer || recognizer == _doubleTapRecognizer || recognizer == _doubleTapEmptyRecognizer)) { return NO; }
+    BOOL strokeToolEnabled = _annotationMode && _annotationEditable && ([_annotationTool isEqualToString:@"ink"] || [_annotationTool isEqualToString:@"eraser"]);
+    if (recognizer == _inkRecognizer) { return strokeToolEnabled; }
+    if (strokeToolEnabled && (recognizer == _singleTapRecognizer || recognizer == _doubleTapRecognizer || recognizer == _doubleTapEmptyRecognizer)) { return NO; }
     return YES;
 }
 
@@ -1415,7 +1450,7 @@ using namespace facebook::react;
         return NO;
     }
 
-    if (gestureRecognizer == _inkRecognizer) { return _annotationMode && _annotationEditable && [_annotationTool isEqualToString:@"ink"]; }
+    if (gestureRecognizer == _inkRecognizer) { return _annotationMode && _annotationEditable && ([_annotationTool isEqualToString:@"ink"] || [_annotationTool isEqualToString:@"eraser"]); }
     return !_singlePage;
 }
 
@@ -1737,12 +1772,106 @@ static NSString *RNPDFGenerateAnnotationId(void)
     return [[NSUUID UUID] UUIDString];
 }
 
+static BOOL RNPDFJSONObjectsEqual(id left, id right)
+{
+    if (left == right) { return YES; }
+    if (!left || !right) { return NO; }
+    if ([left isKindOfClass:[NSDictionary class]] && [right isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *a = (NSDictionary *)left;
+        NSDictionary *b = (NSDictionary *)right;
+        if (a.count != b.count) { return NO; }
+        for (id key in a) {
+            if (!b[key] || !RNPDFJSONObjectsEqual(a[key], b[key])) { return NO; }
+        }
+        return YES;
+    }
+    if ([left isKindOfClass:[NSArray class]] && [right isKindOfClass:[NSArray class]]) {
+        NSArray *a = (NSArray *)left;
+        NSArray *b = (NSArray *)right;
+        if (a.count != b.count) { return NO; }
+        for (NSUInteger i = 0; i < a.count; i++) {
+            if (!RNPDFJSONObjectsEqual(a[i], b[i])) { return NO; }
+        }
+        return YES;
+    }
+    if ([left isKindOfClass:[NSNumber class]] && [right isKindOfClass:[NSNumber class]]) {
+        return fabs([(NSNumber *)left doubleValue] - [(NSNumber *)right doubleValue]) <= 1e-12;
+    }
+    return [left isEqual:right];
+}
+
+static CGFloat RNPDFPointToSegmentDistanceSq(CGPoint p, CGPoint a, CGPoint b)
+{
+    CGFloat dx = b.x - a.x;
+    CGFloat dy = b.y - a.y;
+    CGFloat lenSq = dx * dx + dy * dy;
+    if (lenSq <= 1e-6f) {
+        CGFloat px = p.x - a.x;
+        CGFloat py = p.y - a.y;
+        return px * px + py * py;
+    }
+    CGFloat t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+    t = MIN(1.0f, MAX(0.0f, t));
+    CGFloat projX = a.x + t * dx;
+    CGFloat projY = a.y + t * dy;
+    CGFloat px = p.x - projX;
+    CGFloat py = p.y - projY;
+    return px * px + py * py;
+}
+
+static CGFloat RNPDFCrossProduct(CGPoint a, CGPoint b, CGPoint c)
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static BOOL RNPDFPointOnBoundingSegment(CGPoint p, CGPoint a, CGPoint b)
+{
+    const CGFloat eps = 1e-5f;
+    return p.x >= MIN(a.x, b.x) - eps && p.x <= MAX(a.x, b.x) + eps &&
+           p.y >= MIN(a.y, b.y) - eps && p.y <= MAX(a.y, b.y) + eps;
+}
+
+static BOOL RNPDFSegmentsIntersect(CGPoint a, CGPoint b, CGPoint c, CGPoint d)
+{
+    const CGFloat eps = 1e-6f;
+    CGFloat d1 = RNPDFCrossProduct(c, d, a);
+    CGFloat d2 = RNPDFCrossProduct(c, d, b);
+    CGFloat d3 = RNPDFCrossProduct(a, b, c);
+    CGFloat d4 = RNPDFCrossProduct(a, b, d);
+
+    if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+        ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
+        return YES;
+    }
+    if (fabs(d1) <= eps && RNPDFPointOnBoundingSegment(a, c, d)) { return YES; }
+    if (fabs(d2) <= eps && RNPDFPointOnBoundingSegment(b, c, d)) { return YES; }
+    if (fabs(d3) <= eps && RNPDFPointOnBoundingSegment(c, a, b)) { return YES; }
+    if (fabs(d4) <= eps && RNPDFPointOnBoundingSegment(d, a, b)) { return YES; }
+    return NO;
+}
+
+static CGFloat RNPDFSegmentToSegmentDistanceSq(CGPoint a, CGPoint b, CGPoint c, CGPoint d)
+{
+    if (RNPDFSegmentsIntersect(a, b, c, d)) {
+        return 0.0f;
+    }
+    CGFloat d1 = RNPDFPointToSegmentDistanceSq(a, c, d);
+    CGFloat d2 = RNPDFPointToSegmentDistanceSq(b, c, d);
+    CGFloat d3 = RNPDFPointToSegmentDistanceSq(c, a, b);
+    CGFloat d4 = RNPDFPointToSegmentDistanceSq(d, a, b);
+    return MIN(MIN(d1, d2), MIN(d3, d4));
+}
+
 @implementation RNPDFAnnotationOverlay
 {
     NSMutableArray<NSMutableDictionary *> *_draftAnnotations;
     NSMutableDictionary *_activeInkAnnotation;
-    NSMutableArray<NSString *> *_inkHistory;
+    NSMutableArray<NSDictionary *> *_undoHistory;
     BOOL _inkReachedPageBoundary;
+    BOOL _isErasing;
+    CGPoint _eraserLastPoint;
+    CGPoint _eraserCurrentPoint;
+    NSMutableSet<NSString *> *_pendingErasedIds;
     NSString *_selectedAnnotationId;
     NSMutableDictionary *_activeSelectionAnnotation;
     NSString *_activeSelectionMode;
@@ -1757,13 +1886,16 @@ static NSString *RNPDFGenerateAnnotationId(void)
 {
     if (self = [super initWithFrame:frame]) {
         _draftAnnotations = [NSMutableArray new];
-        _inkHistory = [NSMutableArray new];
+        _undoHistory = [NSMutableArray new];
+        _pendingErasedIds = [NSMutableSet new];
+        _isErasing = NO;
         _annotationMode = NO;
         _annotationEditable = YES;
         _annotationTool = @"select";
         _annotationIdMode = @"auto";
         _annotationInkColor = @"#111111";
         _annotationInkThickness = 2.0f;
+        _annotationEraserRadius = 16.0f;
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
     }
@@ -1789,7 +1921,7 @@ static NSString *RNPDFGenerateAnnotationId(void)
     self.annotationIdMode = idMode ?: @"auto";
 
     NSArray *parsedAnnotations = [self parseAnnotationsFromJSONString:json];
-    if ([_draftAnnotations isEqualToArray:parsedAnnotations]) { return; }
+    if (RNPDFJSONObjectsEqual(_draftAnnotations, parsedAnnotations)) { return; }
     [self resetInkHistory];
     [self clearSelection];
     [self endSelectionInteraction];
@@ -1800,11 +1932,24 @@ static NSString *RNPDFGenerateAnnotationId(void)
 
 - (void)setAnnotationMode:(BOOL)annotationMode tool:(NSString *)tool editable:(BOOL)editable idMode:(NSString *)idMode
 {
+    NSString *normalizedTool = @"select";
+    if ([tool isEqualToString:@"ink"]) {
+        normalizedTool = @"ink";
+    } else if ([tool isEqualToString:@"eraser"]) {
+        normalizedTool = @"eraser";
+    }
     if (_annotationMode != annotationMode) { [self resetInkHistory]; }
-    if (!editable || ![tool isEqualToString:_annotationTool]) { [self cancelInk]; }
+    if (!annotationMode || !editable || ![normalizedTool isEqualToString:_annotationTool]) {
+        [self cancelInk];
+        [self cancelEraser];
+    }
+    if (![normalizedTool isEqualToString:@"select"] && (_selectedAnnotationId != nil || _activeSelectionAnnotation != nil)) {
+        [self clearSelection];
+        [self endSelectionInteraction];
+    }
     _annotationMode = annotationMode;
     _annotationEditable = editable;
-    _annotationTool = [tool isEqualToString:@"ink"] ? @"ink" : @"select";
+    _annotationTool = normalizedTool;
     _annotationIdMode = idMode ?: @"auto";
 
 }
@@ -1813,6 +1958,17 @@ static NSString *RNPDFGenerateAnnotationId(void)
 {
     _annotationInkColor = color.length > 0 ? color : @"#111111";
     _annotationInkThickness = thickness > 0 ? thickness : 2.0f;
+}
+
+- (void)setEraserRadius:(CGFloat)radius
+{
+    CGFloat normalizedRadius = radius > 0 ? radius : 16.0f;
+    if (_annotationEraserRadius != normalizedRadius) {
+        _annotationEraserRadius = normalizedRadius;
+        if (_isErasing) {
+            [self refreshDisplay];
+        }
+    }
 }
 
 - (BOOL)annotationSupportsResize:(NSDictionary *)annotation
@@ -2128,7 +2284,16 @@ static NSString *RNPDFGenerateAnnotationId(void)
 
     if (removeIndex != NSNotFound) {
         [_draftAnnotations removeObjectAtIndex:removeIndex];
-        [_inkHistory removeObject:annotationId];
+        NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
+        for (NSUInteger i = 0; i < _undoHistory.count; i++) {
+            NSDictionary *entry = _undoHistory[i];
+            if ([entry[@"kind"] isEqualToString:@"add"] && [annotationId isEqualToString:entry[@"id"]]) {
+                [toRemove addIndex:i];
+            }
+        }
+        if (toRemove.count > 0) {
+            [_undoHistory removeObjectsAtIndexes:toRemove];
+        }
         [self notifyUndoState];
     }
 
@@ -2314,11 +2479,40 @@ static NSString *RNPDFGenerateAnnotationId(void)
     return 2.0f;
 }
 
+- (void)drawEraserCursor
+{
+    if (!_isErasing) {
+        return;
+    }
+
+    CGFloat radius = _annotationEraserRadius > 0 ? _annotationEraserRadius : 16.0f;
+    CGRect cursorRect = CGRectMake(_eraserCurrentPoint.x - radius,
+                                   _eraserCurrentPoint.y - radius,
+                                   radius * 2.0f,
+                                   radius * 2.0f);
+
+    UIBezierPath *fillPath = [UIBezierPath bezierPathWithOvalInRect:cursorRect];
+    [[UIColor colorWithWhite:1.0f alpha:0.25f] setFill];
+    [fillPath fill];
+
+    [[UIColor colorWithWhite:0.0f alpha:0.55f] setStroke];
+    fillPath.lineWidth = 1.5f;
+    [fillPath stroke];
+
+    if (radius > 2.0f) {
+        CGRect innerRect = CGRectInset(cursorRect, 1.25f, 1.25f);
+        UIBezierPath *innerPath = [UIBezierPath bezierPathWithOvalInRect:innerRect];
+        [[UIColor colorWithWhite:1.0f alpha:0.8f] setStroke];
+        innerPath.lineWidth = 1.0f;
+        [innerPath stroke];
+    }
+}
+
 - (void)drawRect:(CGRect)rect
 {
     [super drawRect:rect];
 
-    if (!_pdfDocument || (_draftAnnotations.count == 0 && !_activeInkAnnotation)) {
+    if (!_pdfDocument || (_draftAnnotations.count == 0 && !_activeInkAnnotation && !_isErasing)) {
         return;
     }
 
@@ -2343,13 +2537,24 @@ static NSString *RNPDFGenerateAnnotationId(void)
                 continue;
             }
 
+            UIColor *strokeColor = [self colorForAnnotationType:type style:annotation[@"style"]];
+            NSString *annotationId = annotation[@"id"];
+            if (_isErasing && annotationId.length > 0 && [_pendingErasedIds containsObject:annotationId]) {
+                CGFloat r = 0, g = 0, b = 0, a = 1;
+                if ([strokeColor getRed:&r green:&g blue:&b alpha:&a]) {
+                    strokeColor = [UIColor colorWithRed:r green:g blue:b alpha:a * 0.2f];
+                } else {
+                    strokeColor = [strokeColor colorWithAlphaComponent:0.2f];
+                }
+            }
+
             if (points.count == 1) {
                 NSDictionary *point = points[0];
                 CGPoint normalizedPoint = CGPointMake([point[@"x"] doubleValue], [point[@"y"] doubleValue]);
                 CGPoint viewPoint = [self viewPointForNormalizedPoint:normalizedPoint page:page];
                 CGFloat radius = [self lineWidthForAnnotation:annotation] / 2.0;
                 CGRect dotRect = CGRectMake(viewPoint.x - radius, viewPoint.y - radius, radius * 2, radius * 2);
-                [[self colorForAnnotationType:type style:annotation[@"style"]] setFill];
+                [strokeColor setFill];
                 [[UIBezierPath bezierPathWithOvalInRect:dotRect] fill];
                 continue;
             }
@@ -2367,7 +2572,7 @@ static NSString *RNPDFGenerateAnnotationId(void)
                 }
             }
 
-            [[self colorForAnnotationType:type style:annotation[@"style"]] setStroke];
+            [strokeColor setStroke];
             path.lineWidth = [self lineWidthForAnnotation:annotation];
             path.lineJoinStyle = kCGLineJoinRound;
             path.lineCapStyle = kCGLineCapRound;
@@ -2377,6 +2582,7 @@ static NSString *RNPDFGenerateAnnotationId(void)
     }
 
     [self drawSelectionDecoration];
+    [self drawEraserCursor];
 }
 
 - (void)beginInkAtViewPoint:(CGPoint)viewPoint page:(PDFPage *)page
@@ -2435,7 +2641,7 @@ static NSString *RNPDFGenerateAnnotationId(void)
     }
     if (!_activeInkAnnotation) { return; }
     [_draftAnnotations addObject:_activeInkAnnotation];
-    [_inkHistory addObject:_activeInkAnnotation[@"id"]];
+    [_undoHistory addObject:@{@"kind": @"add", @"id": _activeInkAnnotation[@"id"]}];
     _activeInkAnnotation = nil;
     [self refreshDisplay];
     [self notifyUndoState];
@@ -2449,27 +2655,237 @@ static NSString *RNPDFGenerateAnnotationId(void)
     [self refreshDisplay];
 }
 
+- (void)markAnnotationsHitByEraserFrom:(CGPoint)startPoint to:(CGPoint)endPoint
+{
+    if (!_pdfDocument || !_pdfView || _draftAnnotations.count == 0) {
+        return;
+    }
+
+    CGFloat radius = _annotationEraserRadius > 0 ? _annotationEraserRadius : 16.0f;
+    CGFloat segMinX = MIN(startPoint.x, endPoint.x);
+    CGFloat segMaxX = MAX(startPoint.x, endPoint.x);
+    CGFloat segMinY = MIN(startPoint.y, endPoint.y);
+    CGFloat segMaxY = MAX(startPoint.y, endPoint.y);
+
+    for (NSDictionary *annotation in _draftAnnotations) {
+        if (![annotation[@"type"] isEqualToString:@"ink"]) {
+            continue;
+        }
+        NSString *annotationId = annotation[@"id"];
+        if (annotationId.length == 0 || [_pendingErasedIds containsObject:annotationId]) {
+            continue;
+        }
+
+        NSNumber *pageIndexValue = annotation[@"page"];
+        NSInteger pageIndex = pageIndexValue.integerValue - 1;
+        if (pageIndex < 0 || pageIndex >= (NSInteger)_pdfDocument.pageCount) {
+            continue;
+        }
+
+        PDFPage *page = [_pdfDocument pageAtIndex:pageIndex];
+        if (!page) {
+            continue;
+        }
+
+        CGFloat threshold = radius + ([self lineWidthForAnnotation:annotation] / 2.0f);
+        CGFloat thresholdSq = threshold * threshold;
+
+        CGPoint pageOrigin = [self viewPointForNormalizedPoint:CGPointMake(0.0f, 0.0f) page:page];
+        CGPoint pageEnd = [self viewPointForNormalizedPoint:CGPointMake(1.0f, 1.0f) page:page];
+        CGFloat pageMinX = MIN(pageOrigin.x, pageEnd.x) - threshold;
+        CGFloat pageMaxX = MAX(pageOrigin.x, pageEnd.x) + threshold;
+        CGFloat pageMinY = MIN(pageOrigin.y, pageEnd.y) - threshold;
+        CGFloat pageMaxY = MAX(pageOrigin.y, pageEnd.y) + threshold;
+        if (segMaxX < pageMinX || segMinX > pageMaxX || segMaxY < pageMinY || segMinY > pageMaxY) {
+            continue;
+        }
+
+        NSArray *points = annotation[@"points"];
+        if (![points isKindOfClass:[NSArray class]] || points.count == 0) {
+            continue;
+        }
+
+        NSUInteger validCount = 0;
+        CGPoint prevViewPt = CGPointZero;
+        BOOL hit = NO;
+        for (NSDictionary *ptDict in points) {
+            if (![ptDict isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            CGPoint currViewPt = [self viewPointForNormalizedPoint:CGPointMake([ptDict[@"x"] doubleValue], [ptDict[@"y"] doubleValue]) page:page];
+            validCount++;
+            if (validCount == 1) {
+                prevViewPt = currViewPt;
+                continue;
+            }
+
+            CGFloat minX = MIN(prevViewPt.x, currViewPt.x) - threshold;
+            CGFloat maxX = MAX(prevViewPt.x, currViewPt.x) + threshold;
+            CGFloat minY = MIN(prevViewPt.y, currViewPt.y) - threshold;
+            CGFloat maxY = MAX(prevViewPt.y, currViewPt.y) + threshold;
+            if (segMaxX >= minX && segMinX <= maxX && segMaxY >= minY && segMinY <= maxY) {
+                if (RNPDFSegmentToSegmentDistanceSq(startPoint, endPoint, prevViewPt, currViewPt) <= thresholdSq) {
+                    hit = YES;
+                    break;
+                }
+            }
+            prevViewPt = currViewPt;
+        }
+
+        if (!hit && validCount == 1) {
+            if (RNPDFPointToSegmentDistanceSq(prevViewPt, startPoint, endPoint) <= thresholdSq) {
+                hit = YES;
+            }
+        }
+
+        if (hit) {
+            [_pendingErasedIds addObject:annotationId];
+        }
+    }
+}
+
+- (void)beginEraserAtViewPoint:(CGPoint)viewPoint
+{
+    if (!_annotationMode || !_annotationEditable || ![_annotationTool isEqualToString:@"eraser"]) {
+        return;
+    }
+
+    [self cancelEraser];
+    _isErasing = YES;
+    _eraserLastPoint = viewPoint;
+    _eraserCurrentPoint = viewPoint;
+    [self markAnnotationsHitByEraserFrom:viewPoint to:viewPoint];
+    [self refreshDisplay];
+}
+
+- (void)moveEraserToViewPoint:(CGPoint)viewPoint
+{
+    if (!_annotationMode || !_annotationEditable || ![_annotationTool isEqualToString:@"eraser"]) {
+        [self cancelEraser];
+        return;
+    }
+    if (!_isErasing) {
+        return;
+    }
+
+    [self markAnnotationsHitByEraserFrom:_eraserLastPoint to:viewPoint];
+    _eraserLastPoint = viewPoint;
+    _eraserCurrentPoint = viewPoint;
+    [self refreshDisplay];
+}
+
+- (void)endEraser
+{
+    if (!_annotationMode || !_annotationEditable || ![_annotationTool isEqualToString:@"eraser"]) {
+        [self cancelEraser];
+        return;
+    }
+    if (!_isErasing) {
+        return;
+    }
+
+    NSMutableArray<NSDictionary *> *removedItems = [NSMutableArray array];
+    NSMutableIndexSet *indicesToRemove = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < _draftAnnotations.count; i++) {
+        NSMutableDictionary *annotation = _draftAnnotations[i];
+        NSString *annotationId = annotation[@"id"];
+        if (annotationId.length > 0 && [_pendingErasedIds containsObject:annotationId]) {
+            [indicesToRemove addIndex:i];
+            [removedItems addObject:@{@"index": @(i), @"annotation": annotation}];
+            if ([_selectedAnnotationId isEqualToString:annotationId]) {
+                _selectedAnnotationId = nil;
+            }
+        }
+    }
+
+    _isErasing = NO;
+    [_pendingErasedIds removeAllObjects];
+
+    if (removedItems.count == 0) {
+        [self refreshDisplay];
+        return;
+    }
+
+    [_draftAnnotations removeObjectsAtIndexes:indicesToRemove];
+    [_undoHistory addObject:@{@"kind": @"erase", @"items": removedItems}];
+    [self refreshDisplay];
+    [self notifyUndoState];
+    if (self.onInkEvent) {
+        self.onInkEvent([NSString stringWithFormat:@"eraseEnd|%lu", (unsigned long)removedItems.count]);
+    }
+}
+
+- (void)cancelEraser
+{
+    BOOL wasErasing = _isErasing || _pendingErasedIds.count > 0;
+    _isErasing = NO;
+    [_pendingErasedIds removeAllObjects];
+    if (wasErasing) {
+        [self refreshDisplay];
+    }
+}
+
 - (void)notifyUndoState
 {
-    if (self.onInkEvent) { self.onInkEvent(_inkHistory.count ? @"annotationUndoStateChanged|true" : @"annotationUndoStateChanged|false"); }
+    if (self.onInkEvent) { self.onInkEvent(_undoHistory.count ? @"annotationUndoStateChanged|true" : @"annotationUndoStateChanged|false"); }
 }
 
 - (void)resetInkHistory
 {
     [self cancelInk];
-    [_inkHistory removeAllObjects];
+    [self cancelEraser];
+    [_undoHistory removeAllObjects];
     [self notifyUndoState];
 }
 
 - (void)undoLastInkStroke
 {
-    if (!_annotationMode || !_annotationEditable || _activeInkAnnotation) { return; }
-    while (_inkHistory.count) {
-        NSString *annotationId = _inkHistory.lastObject;
-        [_inkHistory removeLastObject];
-        for (NSDictionary *annotation in [_draftAnnotations copy]) {
-            if ([annotationId isEqualToString:annotation[@"id"]]) {
-                [self deleteAnnotation:annotation];
+    if (!_annotationMode || !_annotationEditable || _activeInkAnnotation || _isErasing) { return; }
+    while (_undoHistory.count > 0) {
+        NSDictionary *entry = _undoHistory.lastObject;
+        [_undoHistory removeLastObject];
+        NSString *kind = entry[@"kind"];
+        if ([kind isEqualToString:@"add"]) {
+            NSString *annotationId = entry[@"id"];
+            NSUInteger removeIndex = NSNotFound;
+            for (NSUInteger i = 0; i < _draftAnnotations.count; i++) {
+                if ([annotationId isEqualToString:_draftAnnotations[i][@"id"]]) {
+                    removeIndex = i;
+                    break;
+                }
+            }
+            if (removeIndex != NSNotFound) {
+                [_draftAnnotations removeObjectAtIndex:removeIndex];
+                if ([_selectedAnnotationId isEqualToString:annotationId]) {
+                    _selectedAnnotationId = nil;
+                }
+                [self endSelectionInteraction];
+                [self refreshDisplay];
+                [self notifyUndoState];
+                return;
+            }
+        } else if ([kind isEqualToString:@"erase"]) {
+            NSArray<NSDictionary *> *items = entry[@"items"];
+            BOOL restoredAny = NO;
+            for (NSDictionary *item in items) {
+                NSMutableDictionary *annotation = item[@"annotation"];
+                NSString *annotationId = annotation[@"id"];
+                BOOL alreadyPresent = NO;
+                for (NSDictionary *existing in _draftAnnotations) {
+                    if (annotationId.length > 0 && [annotationId isEqualToString:existing[@"id"]]) {
+                        alreadyPresent = YES;
+                        break;
+                    }
+                }
+                if (alreadyPresent) { continue; }
+                NSUInteger targetIndex = MIN([item[@"index"] unsignedIntegerValue], _draftAnnotations.count);
+                [_draftAnnotations insertObject:annotation atIndex:targetIndex];
+                restoredAny = YES;
+            }
+            if (restoredAny) {
+                [self endSelectionInteraction];
+                [self refreshDisplay];
+                [self notifyUndoState];
                 return;
             }
         }

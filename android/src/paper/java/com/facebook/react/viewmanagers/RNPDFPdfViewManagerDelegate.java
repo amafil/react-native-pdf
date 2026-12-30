@@ -86,6 +86,9 @@ public class RNPDFPdfViewManagerDelegate<T extends View, U extends BaseViewManag
       case "annotationInkThickness":
         mViewManager.setAnnotationInkThickness(view, value == null ? 0f : ((Double) value).floatValue());
         break;
+      case "annotationEraserRadius":
+        mViewManager.setAnnotationEraserRadius(view, value == null ? 0f : ((Double) value).floatValue());
+        break;
       case "enableAntialiasing":
         mViewManager.setEnableAntialiasing(view, value == null ? false : (boolean) value);
         break;

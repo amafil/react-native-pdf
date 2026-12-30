@@ -99,6 +99,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private String annotationIdMode = "auto";
     private String annotationInkColor = "#111111";
     private float annotationInkThickness = 2f;
+    private float annotationEraserRadius = 16f;
     private AnnotationOverlayView annotationOverlayView;
 
     private boolean enablePaging = false;
@@ -649,6 +650,11 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         updateAnnotationOverlayConfig();
     }
 
+    public void setAnnotationEraserRadius(float annotationEraserRadius) {
+        this.annotationEraserRadius = annotationEraserRadius > 0f ? annotationEraserRadius : 16f;
+        updateAnnotationOverlayConfig();
+    }
+
     public void cleanup() {
         stopAutoScroll();
         if (!this.isRecycled()) {
@@ -790,7 +796,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 this.annotationIdMode,
                 isAnnotationEditingSupported(),
                 this.annotationInkColor,
-                this.annotationInkThickness
+                this.annotationInkThickness,
+                this.annotationEraserRadius
             );
         }
     }
@@ -798,8 +805,14 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
     private class AnnotationOverlayView extends FrameLayout {
         private final java.util.ArrayList<JSONObject> draftAnnotations = new java.util.ArrayList<>();
         private JSONObject activeInkAnnotation;
-        private final java.util.ArrayList<String> inkHistory = new java.util.ArrayList<>();
+        private final java.util.ArrayList<UndoEntry> undoHistory = new java.util.ArrayList<>();
         private boolean inkReachedPageBoundary;
+        private boolean isErasing = false;
+        private float eraserLastX = 0f;
+        private float eraserLastY = 0f;
+        private float eraserCurrentX = 0f;
+        private float eraserCurrentY = 0f;
+        private final java.util.HashSet<String> pendingErasedIds = new java.util.HashSet<>();
         private boolean navigationGesture;
 
         private String selectedAnnotationId;
@@ -820,6 +833,29 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         private boolean supported = true;
         private String inkColor = "#111111";
         private float inkThickness = 2f;
+        private float eraserRadiusDp = 16f;
+
+        private final class RemovedAnnotation {
+            final int index;
+            final JSONObject annotation;
+
+            RemovedAnnotation(int index, JSONObject annotation) {
+                this.index = index;
+                this.annotation = annotation;
+            }
+        }
+
+        private final class UndoEntry {
+            final String kind;
+            final String annotationId;
+            final java.util.ArrayList<RemovedAnnotation> removedItems;
+
+            UndoEntry(String kind, String annotationId, java.util.ArrayList<RemovedAnnotation> removedItems) {
+                this.kind = kind;
+                this.annotationId = annotationId;
+                this.removedItems = removedItems;
+            }
+        }
 
         AnnotationOverlayView(Context context) {
             super(context);
@@ -829,16 +865,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         }
 
-        void setConfiguration(boolean annotationMode, String annotationTool, boolean annotationEditable, String annotationIdMode, boolean annotationEditingSupported, String annotationInkColor, float annotationInkThickness) {
+        void setConfiguration(boolean annotationMode, String annotationTool, boolean annotationEditable, String annotationIdMode, boolean annotationEditingSupported, String annotationInkColor, float annotationInkThickness, float annotationEraserRadius) {
+            String normalizedTool = "select";
+            if ("ink".equals(annotationTool)) {
+                normalizedTool = "ink";
+            } else if ("eraser".equals(annotationTool)) {
+                normalizedTool = "eraser";
+            }
             if (annotationModeEnabled != annotationMode) { resetInkHistory(); }
-            if (!annotationEditable || !annotationEditingSupported || !TextUtils.equals(tool, annotationTool)) { cancelInk(); }
+            if (!annotationMode || !annotationEditable || !annotationEditingSupported || !TextUtils.equals(tool, normalizedTool)) {
+                cancelInk();
+                cancelEraser();
+            }
+            if (!"select".equals(normalizedTool)) {
+                selectedAnnotationId = null;
+                clearSelectionInteraction();
+            }
             annotationModeEnabled = annotationMode;
-            tool = "ink".equals(annotationTool) ? "ink" : "select";
+            tool = normalizedTool;
             editable = annotationEditable;
             idMode = annotationIdMode == null ? "auto" : annotationIdMode;
             supported = annotationEditingSupported;
             inkColor = TextUtils.isEmpty(annotationInkColor) ? "#111111" : annotationInkColor;
             inkThickness = annotationInkThickness > 0f ? annotationInkThickness : 2f;
+            eraserRadiusDp = annotationEraserRadius > 0f ? annotationEraserRadius : 16f;
 
             if (!annotationModeEnabled || !editable || !supported) {
                 clearSelectionInteraction();
@@ -964,6 +1014,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             if (action == MotionEvent.ACTION_DOWN) { navigationGesture = false; }
             if (event.getPointerCount() > 1 && !navigationGesture) {
                 cancelInk();
+                cancelEraser();
                 clearSelectionInteraction();
                 navigationGesture = true;
                 // The PDF listener did not receive the drawing DOWN. Seed its detectors
@@ -1006,6 +1057,22 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
 
             }
 
+            if ("eraser".equals(currentTool)) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    beginEraser(event.getX(), event.getY());
+                    return true;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    moveEraser(event.getX(), event.getY());
+                    return true;
+                } else if (action == MotionEvent.ACTION_CANCEL) {
+                    cancelEraser();
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP) {
+                    endEraser();
+                    return true;
+                }
+            }
+
             return false;
         }
 
@@ -1039,6 +1106,17 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                         continue;
                     }
 
+                    int color = annotationColor(annotation, Color.BLACK);
+                    String annotationId = annotation.optString("id", "");
+                    if (isErasing && !annotationId.isEmpty() && pendingErasedIds.contains(annotationId)) {
+                        color = Color.argb(
+                            Math.round(Color.alpha(color) * 0.2f),
+                            Color.red(color),
+                            Color.green(color),
+                            Color.blue(color)
+                        );
+                    }
+
                     if (points.length() == 1) {
                         JSONObject point = points.optJSONObject(0);
                         if (point != null) {
@@ -1048,7 +1126,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                             float radius = Math.max(1f, (float) styleFor(annotation).optDouble("thickness", 2.0)) / 2f;
                             Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
                             dotPaint.setStyle(Paint.Style.FILL);
-                            dotPaint.setColor(annotationColor(annotation, Color.BLACK));
+                            dotPaint.setColor(color);
                             canvas.drawCircle(viewPoint.x, viewPoint.y, radius, dotPaint);
                         }
                         continue;
@@ -1077,13 +1155,14 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                     strokePaint.setStrokeJoin(Paint.Join.ROUND);
                     strokePaint.setStrokeCap(Paint.Cap.ROUND);
                     strokePaint.setStrokeWidth(Math.max(1f, (float) styleFor(annotation).optDouble("thickness", 2.0)));
-                    strokePaint.setColor(annotationColor(annotation, Color.BLACK));
+                    strokePaint.setColor(color);
                     canvas.drawPath(path, strokePaint);
 
                 }
             }
 
             drawSelectionDecorations(canvas);
+            drawEraserCursor(canvas);
         }
 
         private boolean handleSelectTouch(MotionEvent event) {
@@ -1145,7 +1224,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
         }
 
         private void drawSelectionDecorations(Canvas canvas) {
-            if (!annotationModeEnabled || !editable || !supported) {
+            if (!annotationModeEnabled || !editable || !supported || !"select".equals(tool)) {
                 return;
             }
 
@@ -1179,6 +1258,45 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 fillPaint.setColor(Color.argb(235, 34, 68, 170));
                 canvas.drawRoundRect(resizeHandle, 2f, 2f, fillPaint);
             }
+        }
+
+        private void drawEraserCursor(Canvas canvas) {
+            if (!isErasing) {
+                return;
+            }
+
+            float density = getDisplayDensity();
+            float radiusPx = getEraserRadiusPx();
+
+            Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(Color.argb(64, 255, 255, 255));
+            canvas.drawCircle(eraserCurrentX, eraserCurrentY, radiusPx, fillPaint);
+
+            Paint outerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            outerPaint.setStyle(Paint.Style.STROKE);
+            outerPaint.setStrokeWidth(1.5f * density);
+            outerPaint.setColor(Color.argb(140, 0, 0, 0));
+            canvas.drawCircle(eraserCurrentX, eraserCurrentY, radiusPx, outerPaint);
+
+            float innerRadius = radiusPx - (1.25f * density);
+            if (innerRadius > 0f) {
+                Paint innerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                innerPaint.setStyle(Paint.Style.STROKE);
+                innerPaint.setStrokeWidth(1.0f * density);
+                innerPaint.setColor(Color.argb(204, 255, 255, 255));
+                canvas.drawCircle(eraserCurrentX, eraserCurrentY, innerRadius, innerPaint);
+            }
+        }
+
+        private float getDisplayDensity() {
+            return getResources() != null && getResources().getDisplayMetrics() != null
+                ? Math.max(1f, getResources().getDisplayMetrics().density)
+                : 1f;
+        }
+
+        private float getEraserRadiusPx() {
+            return (eraserRadiusDp > 0f ? eraserRadiusDp : 16f) * getDisplayDensity();
         }
 
         private void clearSelectionInteraction() {
@@ -1229,7 +1347,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 JSONObject candidate = draftAnnotations.get(i);
                 if (annotationId != null && annotationId.equals(candidate.optString("id", null))) {
                     draftAnnotations.remove(i);
-                    inkHistory.remove(annotationId);
+                    for (int h = undoHistory.size() - 1; h >= 0; h--) {
+                        UndoEntry entry = undoHistory.get(h);
+                        if ("add".equals(entry.kind) && annotationId.equals(entry.annotationId)) {
+                            undoHistory.remove(h);
+                        }
+                    }
                     clearSelectionInteraction();
                     notifyUndoState();
                     break;
@@ -1502,23 +1625,287 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
             invalidate();
         }
 
+        private float pointToSegmentDistanceSq(float px, float py, float ax, float ay, float bx, float by) {
+            float dx = bx - ax;
+            float dy = by - ay;
+            float lenSq = dx * dx + dy * dy;
+            if (lenSq <= 1e-6f) {
+                float ex = px - ax;
+                float ey = py - ay;
+                return ex * ex + ey * ey;
+            }
+            float t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+            t = Math.max(0f, Math.min(1f, t));
+            float projX = ax + t * dx;
+            float projY = ay + t * dy;
+            float ex = px - projX;
+            float ey = py - projY;
+            return ex * ex + ey * ey;
+        }
+
+        private float crossProduct(float ax, float ay, float bx, float by, float cx, float cy) {
+            return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        }
+
+        private boolean pointOnBoundingSegment(float px, float py, float ax, float ay, float bx, float by) {
+            final float eps = 1e-5f;
+            return px >= Math.min(ax, bx) - eps && px <= Math.max(ax, bx) + eps &&
+                   py >= Math.min(ay, by) - eps && py <= Math.max(ay, by) + eps;
+        }
+
+        private boolean segmentsIntersect(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
+            final float eps = 1e-6f;
+            float d1 = crossProduct(cx, cy, dx, dy, ax, ay);
+            float d2 = crossProduct(cx, cy, dx, dy, bx, by);
+            float d3 = crossProduct(ax, ay, bx, by, cx, cy);
+            float d4 = crossProduct(ax, ay, bx, by, dx, dy);
+
+            if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+                ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
+                return true;
+            }
+            if (Math.abs(d1) <= eps && pointOnBoundingSegment(ax, ay, cx, cy, dx, dy)) { return true; }
+            if (Math.abs(d2) <= eps && pointOnBoundingSegment(bx, by, cx, cy, dx, dy)) { return true; }
+            if (Math.abs(d3) <= eps && pointOnBoundingSegment(cx, cy, ax, ay, bx, by)) { return true; }
+            if (Math.abs(d4) <= eps && pointOnBoundingSegment(dx, dy, ax, ay, bx, by)) { return true; }
+            return false;
+        }
+
+        private float segmentToSegmentDistanceSq(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
+            if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) {
+                return 0f;
+            }
+            float d1 = pointToSegmentDistanceSq(ax, ay, cx, cy, dx, dy);
+            float d2 = pointToSegmentDistanceSq(bx, by, cx, cy, dx, dy);
+            float d3 = pointToSegmentDistanceSq(cx, cy, ax, ay, bx, by);
+            float d4 = pointToSegmentDistanceSq(dx, dy, ax, ay, bx, by);
+            return Math.min(Math.min(d1, d2), Math.min(d3, d4));
+        }
+
+        private void markAnnotationsHitByEraser(float startX, float startY, float endX, float endY) {
+            if (PdfView.this.getPageCount() <= 0 || draftAnnotations.isEmpty()) {
+                return;
+            }
+
+            float radiusPx = getEraserRadiusPx();
+            float segMinX = Math.min(startX, endX);
+            float segMaxX = Math.max(startX, endX);
+            float segMinY = Math.min(startY, endY);
+            float segMaxY = Math.max(startY, endY);
+
+            for (JSONObject annotation : draftAnnotations) {
+                if (!"ink".equals(annotation.optString("type", ""))) {
+                    continue;
+                }
+                String annotationId = annotation.optString("id", "");
+                if (annotationId.isEmpty() || pendingErasedIds.contains(annotationId)) {
+                    continue;
+                }
+
+                int pageIndex = annotation.optInt("page", 1) - 1;
+                if (pageIndex < 0 || pageIndex >= PdfView.this.getPageCount()) {
+                    continue;
+                }
+
+                PageRenderInfo pageRenderInfo = PdfView.this.getPageRenderInfo(pageIndex);
+                if (pageRenderInfo == null) {
+                    continue;
+                }
+
+                float strokeWidth = Math.max(1f, (float) styleFor(annotation).optDouble("thickness", 2.0));
+                float threshold = radiusPx + (strokeWidth / 2f);
+                float thresholdSq = threshold * threshold;
+
+                float pageMinX = pageRenderInfo.left - threshold;
+                float pageMaxX = pageRenderInfo.left + pageRenderInfo.width + threshold;
+                float pageMinY = pageRenderInfo.top - threshold;
+                float pageMaxY = pageRenderInfo.top + pageRenderInfo.height + threshold;
+                if (segMaxX < pageMinX || segMinX > pageMaxX || segMaxY < pageMinY || segMinY > pageMaxY) {
+                    continue;
+                }
+
+                JSONArray points = annotation.optJSONArray("points");
+                if (points == null || points.length() == 0) {
+                    continue;
+                }
+
+                int validCount = 0;
+                float prevX = 0f;
+                float prevY = 0f;
+                boolean hit = false;
+                for (int i = 0; i < points.length(); i++) {
+                    JSONObject point = points.optJSONObject(i);
+                    if (point == null) {
+                        continue;
+                    }
+                    float currX = pageRenderInfo.left + ((float) point.optDouble("x", 0f) * pageRenderInfo.width);
+                    float currY = pageRenderInfo.top + ((float) point.optDouble("y", 0f) * pageRenderInfo.height);
+                    validCount++;
+                    if (validCount == 1) {
+                        prevX = currX;
+                        prevY = currY;
+                        continue;
+                    }
+
+                    float minX = Math.min(prevX, currX) - threshold;
+                    float maxX = Math.max(prevX, currX) + threshold;
+                    float minY = Math.min(prevY, currY) - threshold;
+                    float maxY = Math.max(prevY, currY) + threshold;
+                    if (segMaxX >= minX && segMinX <= maxX && segMaxY >= minY && segMinY <= maxY) {
+                        if (segmentToSegmentDistanceSq(startX, startY, endX, endY, prevX, prevY, currX, currY) <= thresholdSq) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    prevX = currX;
+                    prevY = currY;
+                }
+
+                if (!hit && validCount == 1) {
+                    if (pointToSegmentDistanceSq(prevX, prevY, startX, startY, endX, endY) <= thresholdSq) {
+                        hit = true;
+                    }
+                }
+
+                if (hit) {
+                    pendingErasedIds.add(annotationId);
+                }
+            }
+        }
+
+        private void beginEraser(float x, float y) {
+            if (!annotationModeEnabled || !editable || !supported || !"eraser".equals(tool)) {
+                return;
+            }
+            cancelEraser();
+            isErasing = true;
+            eraserLastX = x;
+            eraserLastY = y;
+            eraserCurrentX = x;
+            eraserCurrentY = y;
+            markAnnotationsHitByEraser(x, y, x, y);
+            invalidate();
+        }
+
+        private void moveEraser(float x, float y) {
+            if (!annotationModeEnabled || !editable || !supported || !"eraser".equals(tool)) {
+                cancelEraser();
+                return;
+            }
+            if (!isErasing) {
+                return;
+            }
+            markAnnotationsHitByEraser(eraserLastX, eraserLastY, x, y);
+            eraserLastX = x;
+            eraserLastY = y;
+            eraserCurrentX = x;
+            eraserCurrentY = y;
+            invalidate();
+        }
+
+        private void endEraser() {
+            if (!annotationModeEnabled || !editable || !supported || !"eraser".equals(tool)) {
+                cancelEraser();
+                return;
+            }
+            if (!isErasing) {
+                return;
+            }
+
+            java.util.ArrayList<RemovedAnnotation> removedItems = new java.util.ArrayList<>();
+            java.util.ArrayList<JSONObject> surviving = new java.util.ArrayList<>(draftAnnotations.size());
+            for (int i = 0; i < draftAnnotations.size(); i++) {
+                JSONObject annotation = draftAnnotations.get(i);
+                String annotationId = annotation.optString("id", "");
+                if (!annotationId.isEmpty() && pendingErasedIds.contains(annotationId)) {
+                    removedItems.add(new RemovedAnnotation(i, annotation));
+                    if (annotationId.equals(selectedAnnotationId)) {
+                        selectedAnnotationId = null;
+                    }
+                } else {
+                    surviving.add(annotation);
+                }
+            }
+
+            isErasing = false;
+            pendingErasedIds.clear();
+
+            if (removedItems.isEmpty()) {
+                invalidate();
+                return;
+            }
+
+            draftAnnotations.clear();
+            draftAnnotations.addAll(surviving);
+            undoHistory.add(new UndoEntry("erase", null, removedItems));
+            invalidate();
+            notifyUndoState();
+            PdfView.this.notifyOnChangeWithMessage("eraseEnd|" + removedItems.size());
+        }
+
+        private void cancelEraser() {
+            boolean wasErasing = isErasing || !pendingErasedIds.isEmpty();
+            isErasing = false;
+            pendingErasedIds.clear();
+            if (wasErasing) {
+                invalidate();
+            }
+        }
+
         private void notifyUndoState() {
-            PdfView.this.notifyOnChangeWithMessage("annotationUndoStateChanged|" + !inkHistory.isEmpty());
+            PdfView.this.notifyOnChangeWithMessage("annotationUndoStateChanged|" + !undoHistory.isEmpty());
         }
 
         void resetInkHistory() {
             cancelInk();
-            inkHistory.clear();
+            cancelEraser();
+            undoHistory.clear();
             notifyUndoState();
         }
 
         void undoLastInkStroke() {
-            if (!annotationModeEnabled || !editable || !supported || activeInkAnnotation != null) { return; }
-            while (!inkHistory.isEmpty()) {
-                String id = inkHistory.remove(inkHistory.size() - 1);
-                for (JSONObject annotation : new java.util.ArrayList<>(draftAnnotations)) {
-                    if (id.equals(annotation.optString("id"))) {
-                        deleteAnnotation(annotation);
+            if (!annotationModeEnabled || !editable || !supported || activeInkAnnotation != null || isErasing) { return; }
+            while (!undoHistory.isEmpty()) {
+                UndoEntry entry = undoHistory.remove(undoHistory.size() - 1);
+                if ("add".equals(entry.kind)) {
+                    String id = entry.annotationId;
+                    int removeIndex = -1;
+                    for (int i = 0; i < draftAnnotations.size(); i++) {
+                        if (id != null && id.equals(draftAnnotations.get(i).optString("id", null))) {
+                            removeIndex = i;
+                            break;
+                        }
+                    }
+                    if (removeIndex >= 0) {
+                        draftAnnotations.remove(removeIndex);
+                        if (id != null && id.equals(selectedAnnotationId)) {
+                            selectedAnnotationId = null;
+                        }
+                        clearSelectionInteraction();
+                        invalidate();
+                        notifyUndoState();
+                        return;
+                    }
+                } else if ("erase".equals(entry.kind) && entry.removedItems != null) {
+                    boolean restoredAny = false;
+                    for (RemovedAnnotation item : entry.removedItems) {
+                        String id = item.annotation.optString("id", "");
+                        boolean alreadyPresent = false;
+                        for (JSONObject existing : draftAnnotations) {
+                            if (!id.isEmpty() && id.equals(existing.optString("id", ""))) {
+                                alreadyPresent = true;
+                                break;
+                            }
+                        }
+                        if (alreadyPresent) { continue; }
+                        int targetIndex = Math.max(0, Math.min(item.index, draftAnnotations.size()));
+                        draftAnnotations.add(targetIndex, item.annotation);
+                        restoredAny = true;
+                    }
+                    if (restoredAny) {
+                        clearSelectionInteraction();
+                        invalidate();
+                        notifyUndoState();
                         return;
                     }
                 }
@@ -1531,7 +1918,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                 return;
             }
             draftAnnotations.add(activeInkAnnotation);
-            inkHistory.add(activeInkAnnotation.optString("id"));
+            undoHistory.add(new UndoEntry("add", activeInkAnnotation.optString("id"), null));
             activeInkAnnotation = null;
             invalidate();
             notifyUndoState();

@@ -54,6 +54,7 @@ RCT_EXPORT_VIEW_PROPERTY(annotationEditable, BOOL);
 RCT_EXPORT_VIEW_PROPERTY(annotationIdMode, NSString);
 RCT_EXPORT_VIEW_PROPERTY(annotationInkColor, NSString);
 RCT_EXPORT_VIEW_PROPERTY(annotationInkThickness, float);
+RCT_EXPORT_VIEW_PROPERTY(annotationEraserRadius, float);
 RCT_EXPORT_VIEW_PROPERTY(fitPolicy, int);
 RCT_EXPORT_VIEW_PROPERTY(spacing, int);
 RCT_EXPORT_VIEW_PROPERTY(password, NSString);

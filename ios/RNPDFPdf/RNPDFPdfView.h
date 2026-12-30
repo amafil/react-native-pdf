@@ -58,6 +58,7 @@ UIView
 @property(nonatomic, strong) NSString *annotationIdMode;
 @property(nonatomic, strong) NSString *annotationInkColor;
 @property(nonatomic) float annotationInkThickness;
+@property(nonatomic) float annotationEraserRadius;
 @property(nonatomic) int fitPolicy;
 @property(nonatomic) int spacing;
 @property(nonatomic, strong) NSString *password;

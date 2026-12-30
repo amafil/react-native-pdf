@@ -52,4 +52,18 @@ describe('Ink undo native bridge', () => {
     pdf._onChange({nativeEvent: {message: 'strokeEnd'}});
     expect(onAnnotationStrokeEnd).toHaveBeenCalledTimes(1);
   });
+
+  it('forwards native erase completion counts without triggering strokeEnd', () => {
+    const onAnnotationStrokeEnd = jest.fn();
+    const onAnnotationEraseEnd = jest.fn();
+    const pdf = createPdf({onAnnotationStrokeEnd, onAnnotationEraseEnd});
+    pdf._onChange({nativeEvent: {message: 'eraseEnd|3'}});
+    pdf._onChange({nativeEvent: {message: 'eraseEnd'}});
+    expect(onAnnotationEraseEnd.mock.calls).toEqual([[{erasedCount: 3}], [{erasedCount: 1}]]);
+    expect(onAnnotationStrokeEnd).not.toHaveBeenCalled();
+  });
+
+  it('provides a default eraser radius', () => {
+    expect((Pdf as any).defaultProps.annotationEraserRadius).toBe(16);
+  });
 });

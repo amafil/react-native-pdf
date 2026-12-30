@@ -130,5 +130,120 @@ int main() { @autoreleasepool {
     [view addGestureRecognizer:twoFinger];
     [twoFinger touchesBegan:[first setByAddingObjectsFromSet:second] withEvent:event];
     check(twoFinger.state == UIGestureRecognizerStateFailed, @"simultaneous fingers never start drawing");
+
+    // --- Eraser tool & unified undo checks ---
+    [overlay deleteAllAnnotations];
+    [overlay setAnnotationMode:YES tool:@"ink" editable:YES idMode:@"auto"];
+    [overlay setInkDefaultsColor:@"#111111" thickness:2.0f];
+    [overlay setEraserRadius:10.0f];
+
+    // Draw U-shaped stroke whose bounding box encloses (360..440, 150..220) without touching it.
+    [overlay beginInkAtViewPoint:CGPointMake(300, 100) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(300, 300) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(500, 300) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(500, 100) page:page];
+    [overlay endInk];
+    check(saved(overlay).count == 1, @"U-shaped stroke created");
+
+    [events removeAllObjects];
+    [overlay setAnnotationMode:YES tool:@"eraser" editable:YES idMode:@"auto"];
+    [overlay beginEraserAtViewPoint:CGPointMake(360, 150)];
+    [overlay moveEraserToViewPoint:CGPointMake(440, 220)];
+    [overlay endEraser];
+    check(saved(overlay).count == 1, @"swiping inside bounding box misses polyline");
+    check(events.count == 0, @"empty erase emits no events");
+
+    // Erase the U-shape provisionally: excluded from save until end, undo blocked mid-erase, cancel restores.
+    [overlay beginEraserAtViewPoint:CGPointMake(300, 200)];
+    check(saved(overlay).count == 1, @"provisional erase keeps stroke in draft until end");
+    [overlay undoLastInkStroke];
+    check(saved(overlay).count == 1, @"undo is ignored while erasing");
+    [overlay cancelEraser];
+    check(saved(overlay).count == 1 && events.count == 0, @"cancelEraser restores stroke with no events");
+
+    // Draw -> Erase -> Undo (restores) -> Undo (removes drawn stroke).
+    [overlay deleteAllAnnotations];
+    [overlay setAnnotationMode:YES tool:@"ink" editable:YES idMode:@"auto"];
+    [overlay beginInkAtViewPoint:CGPointMake(100, 100) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(200, 100) page:page];
+    [overlay endInk];
+    NSString *drawnId = saved(overlay)[0][@"id"];
+    [events removeAllObjects];
+    [overlay setAnnotationMode:YES tool:@"eraser" editable:YES idMode:@"auto"];
+    [overlay beginEraserAtViewPoint:CGPointMake(150, 100)];
+    [overlay endEraser];
+    check(saved(overlay).count == 0, @"tap on stroke erases it");
+    check([events containsObject:@"eraseEnd|1"], @"erase emits eraseEnd with count");
+    check([events containsObject:@"annotationUndoStateChanged|true"], @"erase keeps undo enabled");
+    [overlay undoLastInkStroke];
+    check(saved(overlay).count == 1 && [saved(overlay)[0][@"id"] isEqualToString:drawnId], @"first undo restores erased stroke");
+    [overlay undoLastInkStroke];
+    check(saved(overlay).count == 0 && [events.lastObject isEqualToString:@"annotationUndoStateChanged|false"], @"second undo removes originally drawn stroke");
+
+    // Multi-stroke single-drag erase preserves order on restore and works on pre-existing strokes.
+    [overlay setAnnotationMode:YES tool:@"ink" editable:YES idMode:@"auto"];
+    [overlay beginInkAtViewPoint:CGPointMake(100, 100) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(200, 100) page:page];
+    [overlay endInk];
+    [overlay beginInkAtViewPoint:CGPointMake(100, 180) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(120, 180) page:page];
+    [overlay endInk];
+    [overlay beginInkAtViewPoint:CGPointMake(180, 260) page:page];
+    [overlay endInk]; // single-point dot
+    NSArray *idsBefore = @[saved(overlay)[0][@"id"], saved(overlay)[1][@"id"], saved(overlay)[2][@"id"]];
+    // Reset session history so these behave as pre-existing saved strokes.
+    [overlay setAnnotationMode:NO tool:@"eraser" editable:YES idMode:@"auto"];
+    [overlay setAnnotationMode:YES tool:@"eraser" editable:YES idMode:@"auto"];
+    [events removeAllObjects];
+    // Drag down at x=180 from y=100 to y=260: hits stroke 0 and dot stroke 2, skipping stroke 1 on the left.
+    [overlay beginEraserAtViewPoint:CGPointMake(180, 100)];
+    [overlay moveEraserToViewPoint:CGPointMake(180, 260)];
+    [overlay endEraser];
+    check(saved(overlay).count == 1 && [saved(overlay)[0][@"id"] isEqualToString:idsBefore[1]], @"multi-stroke drag erases hit line and single-point dot");
+    check([events containsObject:@"eraseEnd|2"], @"multi-stroke drag reports exact count");
+    check([events containsObject:@"annotationUndoStateChanged|true"], @"erasing pre-existing strokes enables undo");
+    [overlay undoLastInkStroke];
+    check(saved(overlay).count == 3, @"single undo restores all strokes from one eraser drag");
+    check([saved(overlay)[0][@"id"] isEqualToString:idsBefore[0]] &&
+          [saved(overlay)[1][@"id"] isEqualToString:idsBefore[1]] &&
+          [saved(overlay)[2][@"id"] isEqualToString:idsBefore[2]], @"restored strokes preserve original order");
+    check([events.lastObject isEqualToString:@"annotationUndoStateChanged|false"], @"undo stack empty after restoring pre-existing erase");
+
+    // Configurable eraser radius + thick stroke half-width edge hit.
+    [overlay deleteAllAnnotations];
+    [overlay setAnnotationMode:YES tool:@"ink" editable:YES idMode:@"auto"];
+    [overlay setInkDefaultsColor:@"#E53935" thickness:24.0f];
+    [overlay beginInkAtViewPoint:CGPointMake(100, 200) page:page];
+    [overlay appendInkPointAtViewPoint:CGPointMake(200, 200) page:page];
+    [overlay endInk];
+    [overlay setAnnotationMode:YES tool:@"eraser" editable:YES idMode:@"auto"];
+    [overlay setEraserRadius:10.0f]; // threshold = 10 + 12 = 22
+    [overlay beginEraserAtViewPoint:CGPointMake(150, 226)]; // dist = 26 > 22
+    [overlay endEraser];
+    check(saved(overlay).count == 1, @"small eraser radius misses outside stroke edge");
+    [overlay setEraserRadius:20.0f]; // threshold = 20 + 12 = 32
+    [overlay beginEraserAtViewPoint:CGPointMake(150, 226)]; // dist = 26 <= 32
+    [overlay endEraser];
+    check(saved(overlay).count == 0, @"larger eraser radius hits thick stroke edge");
+
+    // Disabling mode/editable or switching tool mid-erase cancels pending erase and rejects late callbacks.
+    for (NSString *restriction in @[@"mode", @"editable", @"tool"]) {
+        [overlay deleteAllAnnotations];
+        [overlay setAnnotationMode:YES tool:@"ink" editable:YES idMode:@"auto"];
+        [overlay beginInkAtViewPoint:CGPointMake(100, 100) page:page];
+        [overlay appendInkPointAtViewPoint:CGPointMake(200, 100) page:page];
+        [overlay endInk];
+        [overlay setAnnotationMode:YES tool:@"eraser" editable:YES idMode:@"auto"];
+        [overlay beginEraserAtViewPoint:CGPointMake(150, 100)];
+        [overlay setAnnotationMode:![restriction isEqual:@"mode"]
+                             tool:[restriction isEqual:@"tool"] ? @"ink" : @"eraser"
+                         editable:![restriction isEqual:@"editable"] idMode:@"auto"];
+        [events removeAllObjects];
+        [overlay moveEraserToViewPoint:CGPointMake(160, 100)];
+        [overlay endEraser];
+        check(saved(overlay).count == 1, @"disabling eraser cancels pending erase and rejects late callbacks");
+        check([events filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'eraseEnd'"]].count == 0, @"late eraser callbacks emit no eraseEnd");
+    }
+
     NSLog(@"PASS: %d native Ink checks", checks);
 } return 0; }

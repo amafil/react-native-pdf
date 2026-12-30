@@ -37,6 +37,7 @@
   annotationIdMode: ?string,
   annotationInkColor: ?string,
   annotationInkThickness: ?Float,
+  annotationEraserRadius: ?Float,
    onChange: ?BubblingEventHandler<ChangeEvent>,
    singlePage: ?boolean,
  |}>;

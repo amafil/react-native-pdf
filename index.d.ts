@@ -28,7 +28,7 @@ export type Source = {
 };
 
 export type AnnotationIdMode = 'auto' | 'manual';
-export type AnnotationTool = 'select' | 'ink';
+export type AnnotationTool = 'select' | 'ink' | 'eraser';
 
 export type AnnotationPoint = {
     x: number,
@@ -131,6 +131,10 @@ export interface PdfProps {
      */
     annotationInkThickness?: number,
     /**
+     * Hit-test and visual cursor radius (in dp/pt) used by the eraser tool. Defaults to 16.
+     */
+    annotationEraserRadius?: number,
+    /**
      * Only works on iOS. Defaults to `true`.
      */
     enableTextSelection?: boolean;
@@ -154,6 +158,10 @@ export interface PdfProps {
     onHardwarePageTurn?: (direction: PageTurnDirection, page: number, numberOfPages: number, source: HardwarePageTurnSource) => void,
     onAutoScrollEnd?: () => void,
     onAnnotationStrokeEnd?: () => void,
+    /**
+     * Invoked after an eraser gesture commits removal of one or more ink strokes.
+     */
+    onAnnotationEraseEnd?: (state: { erasedCount: number }) => void,
     onAnnotationUndoStateChanged?: (state: { canUndo: boolean }) => void,
     onTextSelectionChange?: (event: TextSelectionChangeEvent) => void,
 }
@@ -172,7 +180,9 @@ export interface PdfRef {
      * Deletes all custom annotations in the current overlay draft.
      */
     deleteAllAnnotations(): void
-    /** Removes the most recent surviving Ink stroke created in this editing session. */
+    /**
+     * Undoes the most recent ink draw or eraser action performed in this editing session.
+     */
     undoLastInkStroke(): void
     /**
      * Moves one page backward or forward using the same navigation rules as native hardware page-turn input.

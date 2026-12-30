@@ -13,11 +13,11 @@ A react native PDF view component (cross-platform support)
 * support password protected pdf
 * jump to a specific page in the pdf
 * auto scroll with configurable speed (ideal for music sheets)
-* draw, select, move, resize and undo Ink annotations
+* draw, erase, select, move, resize and undo Ink annotations
 
 ### Annotation editing
 
-The component accepts an annotation document through the `annotations` prop together with `annotationMode`, `annotationTool`, `annotationEditable`, and `annotationIdMode`. Ink defaults can be controlled with `annotationInkColor` and `annotationInkThickness`.
+The component accepts an annotation document through the `annotations` prop together with `annotationMode`, `annotationTool`, `annotationEditable`, and `annotationIdMode`. Ink defaults can be controlled with `annotationInkColor` and `annotationInkThickness`, and eraser hit/cursor size (in dp/pt, default `16`) with `annotationEraserRadius`.
 
 ```tsx
 const annotations = {
@@ -49,17 +49,19 @@ const annotations = {
 />
 ```
 
-Supported tools are `select` and `ink`. Custom annotation documents contain only `type: "ink"`; other types are ignored on load and omitted on save.
+Supported tools are `select`, `ink`, and `eraser`. Custom annotation documents contain only `type: "ink"`; other types are ignored on load and omitted on save.
 
 In `select` mode, tap an annotation to select it, drag to move it, and use the resize handle to resize Ink strokes. Deletion is host-controlled: call `pdfRef.current.deleteSelectedAnnotation()` or `pdfRef.current.deleteAllAnnotations()` from your own UI.
 
+In `eraser` mode, tap or swipe with one finger over any part of an Ink stroke to mark the entire stroke for removal (rendered dimmed with a circular cursor under the finger) and release to commit. Adding a second finger cancels the provisional erase and switches to navigation until every finger lifts. When one or more strokes are erased, `onAnnotationEraseEnd({erasedCount})` is invoked.
+
 Call `await pdfRef.current.saveAnnotations()` to receive the current document back from native as `{ editable, idMode, annotations }`.
 
-Draw with one finger; scroll or pinch with two. Adding a second finger discards the current provisional stroke and switches to navigation until every finger lifts. Cancelled and provisional strokes are never saved or reported through `onAnnotationStrokeEnd`.
+Draw or erase with one finger; scroll or pinch with two. Adding a second finger discards the current provisional draw or erase gesture and switches to navigation until every finger lifts. Cancelled and provisional gestures are never saved or reported through `onAnnotationStrokeEnd` / `onAnnotationEraseEnd`.
 
-Call `pdfRef.current.undoLastInkStroke()` to remove the latest surviving stroke drawn in the current annotation session. Subscribe to `onAnnotationUndoStateChanged={({canUndo}) => setCanUndo(canUndo)}` to enable your Undo button. Undo works across pages and does not undo moves, resizing or deletions. There is no redo. It is a no-op while a stroke is in progress or editing is disabled.
+Call `pdfRef.current.undoLastInkStroke()` to undo the latest draw or erase action performed in the current annotation session (a single undo restores all strokes removed during one eraser drag in their original order, including strokes loaded before editing). Subscribe to `onAnnotationUndoStateChanged={({canUndo}) => setCanUndo(canUndo)}` to enable your Undo button. Undo works across pages and does not undo moves, resizing, or `select` deletions. There is no redo. It is a no-op while a stroke or eraser drag is in progress or editing is disabled.
 
-History resets when annotation mode closes, the PDF changes, all strokes are deleted, or a different annotation document replaces the draft. Saving and supplying the same content back through `annotations` preserves history, regardless of JSON object key order. Existing strokes loaded before editing cannot be undone; select and delete them instead.
+History resets when annotation mode closes, the PDF changes, all strokes are deleted, or a different annotation document replaces the draft. Saving and supplying the same content back through `annotations` preserves history, regardless of JSON object key order. Existing strokes loaded before editing cannot be undone after load unless erased during the current session.
 
 ```tsx
 <Button title="Undo last stroke" disabled={!canUndo}

@@ -73,13 +73,15 @@ export default class Pdf extends Component {
         singlePage: PropTypes.bool,
         annotations: PropTypes.object,
         annotationMode: PropTypes.bool,
-        annotationTool: PropTypes.oneOf(['select', 'ink']),
+        annotationTool: PropTypes.oneOf(['select', 'ink', 'eraser']),
         annotationEditable: PropTypes.bool,
         annotationIdMode: PropTypes.oneOf(['auto', 'manual']),
         onAnnotationUndoStateChanged: PropTypes.func,
         onAnnotationStrokeEnd: PropTypes.func,
+        onAnnotationEraseEnd: PropTypes.func,
         annotationInkColor: PropTypes.string,
         annotationInkThickness: PropTypes.number,
+        annotationEraserRadius: PropTypes.number,
         transformFile: PropTypes.bool,
         onLoadComplete: PropTypes.func,
         onPageChanged: PropTypes.func,
@@ -129,6 +131,7 @@ export default class Pdf extends Component {
         annotationIdMode: 'auto',
         annotationInkColor: '#111111',
         annotationInkThickness: 2,
+        annotationEraserRadius: 16,
         transformFile: false,
         onLoadProgress: (percent) => {
         },
@@ -722,6 +725,10 @@ export default class Pdf extends Component {
                 this.props.onAnnotationUndoStateChanged?.({canUndo: message[1] === 'true'});
             } else if (message[0] === 'strokeEnd') {
                 this.props.onAnnotationStrokeEnd && this.props.onAnnotationStrokeEnd();
+            } else if (message[0] === 'eraseEnd') {
+                const parsedCount = Number(message[1]);
+                const erasedCount = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+                this.props.onAnnotationEraseEnd && this.props.onAnnotationEraseEnd({erasedCount});
             }
         }
 
